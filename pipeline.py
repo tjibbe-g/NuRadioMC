@@ -52,6 +52,7 @@ from matplotlib.colors import Normalize
 from astropy.time import Time
 from mpl_toolkits.axes_grid1.axes_divider import make_axes_locatable
 from NuRadioReco.framework.parameters import showerParameters as shp
+from scipy.signal import hilbert, resample
 
 # -----------NRR imports-----------
 import NuRadioReco.framework.event
@@ -106,10 +107,13 @@ LONG_FILEPATH = Path("/vol/astro7/lofar/sim/pipeline/events")
 
 # individual files at filepath + event_id + run_id + proton/iron +  SIM + sim_id + .hdf5
 HDF5_FILEPATH = Path("/vol/astro7/lofar/sim/hdf5_files")
-
+NEW_HDF5_PATH = Path("/vol/astro5/lofar/tgottmer/coreas/sims/events")
 LOFAR_PATH = (
-    "/vol/astro5/lofar/tgottmer/NuRadioMC/NuRadioReco/detector/LOFAR/LOFAR.json"
+    "/vol/astro5/lofar/tgottmer/simfiles/lofar_outer_only.json"
 )
+# LOFAR_PATH = (
+#     "/vol/astro5/lofar/tgottmer/NuRadioMC/NuRadioReco/detector/LOFAR/LOFAR.json"
+# )
 STAR_PATH = "/vol/astro5/lofar/tgottmer/simfiles/sim-detector.json"
 NOISE_ARR = np.load("/vol/astro5/lofar/tgottmer/simfiles/lofar_real_noise_library.npy")
 
@@ -140,6 +144,53 @@ def set_fluence_of_efields(
     return None
 
 
+def _shifted(block, dt, start, dt_out, n_out, p=64):
+    """block (sampled at dt from time 0) evaluated at start + j*dt_out, j < n_out:
+    FFT fractional shift, then FFT resampling (exact for band-limited noise). p samples of
+    margin on both sides keep the FFT edge effects out of the returned part."""
+    i0 = int(np.floor(start / dt))
+    frac = start / dt - i0
+    r = dt / dt_out
+    while abs(p * r - round(p * r)) > 1e-6:          # margin must map to whole output samples
+        p += 1
+    m = int(np.ceil(n_out / r)) + 2 * p + 2
+    while abs(m * r - round(m * r)) > 1e-6:          # resampled length must be an integer
+        m += 1
+    if i0 - p < 0 or i0 - p + m > len(block):
+        raise ValueError("noise block too short for this simulated trace; increase n_noise or pad")
+    seg = block[i0 - p:i0 - p + m]
+    f = np.fft.rfftfreq(m)
+    y = np.fft.irfft(np.fft.rfft(seg) * np.exp(2j * np.pi * f * frac), m)
+    z = resample(y, int(round(m * r))) if abs(r - 1) > 1e-12 else y
+    j0 = int(round(p * r))
+    return z[j0:j0 + n_out]
+
+
+def embed_in_noise(trace, times, block, dt_noise, t_center=0.0, pad=200):
+    """Put a noiseless simulated channel into its full data noise block (data-length trace).
+ 
+    The output time axis is the block's n samples at dt_noise, centred on simulated time
+    t_center: t_out = t_center + (k - n//2) * dt_noise. Use the same t_center for every channel
+    of the event, so all channels share one output time axis. The simulated pulse keeps its
+    simulated time, so the relative timing between channels (including per-station offsets) is
+    kept, and the pulses sit in the middle of the block as in the data. The simulation is
+    resampled onto the block's grid with an exact band-limited shift; filter it with the same
+    bandpass as the data first. Outside the simulated time span only noise is added.
+    Returns (trace_out, times_out)."""
+    blk = np.asarray(block, float)
+    n = blk.size
+    t_out = t_center + (np.arange(n) - n // 2) * dt_noise
+    ts, x = np.asarray(times, float), np.asarray(trace, float)
+    dts = np.median(np.diff(ts))
+    k = np.flatnonzero((t_out >= ts[0]) & (t_out <= ts[-1]))
+    sig = np.zeros(n)
+    if k.size:
+        xp = np.concatenate([np.zeros(pad), x, np.zeros(pad)])           # noiseless: zero padding
+        start = t_out[k[0]] - (ts[0] - pad * dts)
+        sig[k[0]:k[-1] + 1] = _shifted(xp, dts, start, dt_noise, k.size)
+    return blk + sig, t_out
+
+
 def read_event(
     event_file: str,
     detector: Literal["star", "LOFAR"],
@@ -150,6 +201,9 @@ def read_event(
     sim_id: int,
     percent_cut: float = 0.05,
     snr_cut: float = 3,
+    add_noise: bool = True,
+    timing_jitter = None,
+    ch_params: dict = None,
 ) -> Tuple[
     NuRadioReco.framework.event.Event,
     NuRadioReco.detector.detector_base.DetectorBase
@@ -169,6 +223,7 @@ def read_event(
         sim_id (int): id of simulation of event
         percent_cut (float): Percentage for where to cut antenna responses
         snr_cut (float): SNR cutoff
+        add_noise (bool): addition of noise
 
     Returns:
         NuRadioReco.framework.event.Event: NRR event
@@ -200,6 +255,7 @@ def read_event(
         event_file,
         log_level=logging.WARNING,
         site="lofar",
+        interp_lowfreq=30.0 * units.MHz,
         interp_highfreq=80.0 * units.MHz,
     )
     interpolator = readCoREASDetector_inst.coreas_interpolator
@@ -234,24 +290,64 @@ def read_event(
             identifier.run(event, station, "forced", "cosmic_ray")
             logger.info(f"Converting station {station.get_id()}")
             convert.run(event, station, det)
-            resampler.run(event, station, det, 400 * units.MHz)
+            resampler.run(event, station, det, 200 * units.MHz)
 
-            logging.info("Adding noise...")
-            for channel in station.iter_channels():
-                trace = channel.get_trace()
-                if len(trace) <= len(NOISE_ARR):
-                    start_index = np.random.randint(0, len(NOISE_ARR) - len(trace) + 1)
-                    channel.set_trace(
-                        trace + NOISE_ARR[start_index : start_index + len(trace)],
-                        sampling_rate=channel.get_sampling_rate(),
-                    )
+            if add_noise:
+                logging.info("Adding noise...")
+                for channel in station.iter_channels():
+                    trace = channel.get_trace()
+                    channel_id = channel.get_id()
+                    if ch_params:  #
+                        snrs, noise, info = ch_params["snrs"], ch_params["noise"], ch_params["info"]
+                        try:
+                            s, peak, rms = snrs[channel_id]                                # from snr_and_noise on the data
+                            # if channel_id not in snrs or snrs[channel_id][0] < 5:        # no data channel, or too weak
+                            #     rat = 1                                
+                            # else:
+                            #     a_sig = np.sqrt(max(peak**2 - 2 * rms**2, 0.0))
+                            #     a_sim = np.abs(hilbert(trace)).max()                          # noiseless simulation
+                            #     rat = 1
+                                
+                            # trace = rat * trace
+                            trace, times = embed_in_noise(trace, channel.get_times(), noise[channel_id], info["dt"])                            
+                            channel.set_trace(trace, sampling_rate=channel.get_sampling_rate())
+                            channel.set_trace_start_time(times[0])
+                        except KeyError:
+                            station.remove_channel(channel_id)
+                            continue
+                    
+                    # if len(trace) <= len(NOISE_ARR):
+                    #     start_index = np.random.randint(0, len(NOISE_ARR) - len(trace) + 1)
+                    #     seg = NOISE_ARR[start_index:start_index + len(trace)]
+                    #     # seg = seg * (snrs[channel_id][2] / np.std(NOISE_ARR))
+                    #     channel.set_trace(
+                    #         trace + seg,
+                    #         sampling_rate=channel.get_sampling_rate(),
+                    #     )
+                    
+                    if timing_jitter is not None:
+                        jitter = np.random.normal(0, timing_jitter)
+                        channel.apply_time_shift(-1 * jitter * units.ns)
 
+            logging.info("Upsampling...")
+            resampler.run(event, station, det, 0.8 * units.GHz)
+            # logging.info("Converting to efields...")
             # v_to_e_converter.run(event, station, det)
+
         event.get_first_sim_shower().set_parameter(shp.atmospheric_model, np.int64(1))
         # --- Step 3: Apply physics cuts and generate plots ---
-        event_after_cut = apply_cut(event, det, "SNR", snr_cut)
+        event_after_cut = apply_cut(
+            event, 
+            det, 
+            "Cherenkov_data", 
+            radius=1.5, 
+            xmax=650, 
+            zenith=event.get_first_sim_shower().get_parameter(shp.zenith), 
+            core=core_position
+        )
 
-        make_detector_fluence_plot(event, det, output_dir, detector, event_id, sim_id)
+
+        # make_detector_fluence_plot(event, det, output_dir, detector, event_id, sim_id)
 
     except StopIteration:
         logger.error(f"No events were found or processed in the file: {event_file}")
@@ -338,6 +434,9 @@ def calc_interferometetric_depth(
             use_voltage_traces=True,
             n_samples=1024,
             use_interferometric_axis=True,
+            single_polarization=True,
+            hist_reject=True,
+            all_traces=False
         )
     except RuntimeError:
         logger.error(
@@ -508,6 +607,10 @@ def generate_data(
     core_position: List[float] = [0, 0],
     debug: bool = False,
     percent_cut: float = 0.05,
+    snr_cut: float = 3,
+    add_noise: bool = True, 
+    timing_jitter: float = None,
+    ch_params: dict = None,
 ) -> None:
     """Generates all data for single event by filepath. Data including, event
     x_rit, longitudonal profiles and footprints. This is done in the directory
@@ -536,7 +639,7 @@ def generate_data(
 
     for i, (event_file, long_file) in enumerate(zip(event_files, long_files)):
         failed = False  # used to check if reading failed -> if so skip interferometry but store data
-        event_id, sim_id = int(event_file.parts[-4]), event_file.stem
+        event_id, sim_id = int(event_file.parts[-4]), event_file.stem  # -4 for old sims, -5 for new-sims
 
         logger.info(
             f"processing event_id {i+1} of {len(event_files)} - {event_id} {sim_id}"
@@ -545,16 +648,16 @@ def generate_data(
         copy_long_file(long_file, output_dir)
 
         try:
-            event_star, det_star, star_interpolator = read_event(
-                event_file,
-                "star",
-                station_ids_star,
-                [0, 0],
-                output_dir,
-                event_id,
-                sim_id,
-                percent_cut,
-            )
+            # event_star, det_star, star_interpolator = read_event(
+            #     event_file,
+            #     "star",
+            #     station_ids_star,
+            #     [0, 0],
+            #     output_dir,
+            #     event_id,
+            #     sim_id,
+            #     percent_cut,
+            # )
             event_lofar, det_lofar, lofar_interpolator = read_event(
                 event_file,
                 "LOFAR",
@@ -564,6 +667,10 @@ def generate_data(
                 event_id,
                 sim_id,
                 percent_cut,
+                snr_cut,
+                add_noise,
+                timing_jitter,
+                ch_params=ch_params
             )
 
         except Exception as err:
@@ -578,9 +685,9 @@ def generate_data(
                 )
                 continue  # prevents crashing thread if reading event fails
 
-            event_star.get_first_sim_shower().set_parameter(
-                shp.fail_mode, "interpolator"
-            )
+            # event_star.get_first_sim_shower().set_parameter(
+            #     shp.fail_mode, "interpolator"
+            # )
             event_lofar.get_first_sim_shower().set_parameter(
                 shp.fail_mode, "interpolator"
             )
@@ -589,22 +696,22 @@ def generate_data(
         if not failed:
             try:
                 logger.info("Runnning axis interferometry...")
-                make_fluence_plot(
-                    event_star, star_interpolator, output_dir, event_id, sim_id
-                )
-                axis_reco.run(
-                    event_star,
-                    det_star,
-                    use_MC_geometry=True,
-                    use_MC_pulses=False,
-                    use_voltage_traces=True,
-                    n_samples=2048,
-                    cross_section_size=200,
-                    cross_section_spacing=[10, 10, 10, 10, 10],
-                    depths=[400, 500, 600, 700, 800, 900],
-                    bootstrap=False
-                )
-                star_ax_cov = axis_reco._axis_pcov
+                # make_fluence_plot(
+                #     event_star, star_interpolator, output_dir, event_id, sim_id
+                # )
+                # axis_reco.run(
+                #     event_star,
+                #     det_star,
+                #     use_MC_geometry=True,
+                #     use_MC_pulses=False,
+                #     use_voltage_traces=False,
+                #     n_samples=2048,
+                #     cross_section_size=200,
+                #     cross_section_spacing=[10, 10, 10, 10, 10, 10],
+                #     depths=[400, 500, 600, 700, 800, 900],
+                #     bootstrap=False
+                # )
+                # star_ax_cov = axis_reco._axis_pcov
 
                 axis_reco.run(
                     event_lofar,
@@ -614,22 +721,25 @@ def generate_data(
                     use_voltage_traces=True,
                     n_samples=2048,
                     cross_section_size=200,
-                    cross_section_spacing=[10, 10, 10, 10, 10],
+                    cross_section_spacing=[10, 10, 10, 10, 10, 10],
                     depths=[400, 500, 600, 700, 800, 900],
-                    bootstrap=True
+                    bootstrap=True,
+                    single_polarization=True,
+                    hist_reject=True,
+                    all_traces=False
                 )
                 lofar_ax_cov = axis_reco._axis_pcov
 
                 logger.info("Running depth interferometry...")
-                calc_interferometetric_depth(
-                    event_star,
-                    det_star,
-                    interferometric_depth_module,
-                    output_dir / "long_depth_interpolated" / "star",
-                    event_id,
-                    sim_id,
-                )
-                star_depth_pcov = interferometric_depth_module._peak_fit_pcov
+                # calc_interferometetric_depth(
+                #     event_star,
+                #     det_star,
+                #     interferometric_depth_module,
+                #     output_dir / "long_depth_interpolated" / "star",
+                #     event_id,
+                #     sim_id,
+                # )
+                # star_depth_pcov = interferometric_depth_module._peak_fit_pcov
                 calc_interferometetric_depth(
                     event_lofar,
                     det_lofar,
@@ -648,27 +758,27 @@ def generate_data(
                     f"Failed interferometry for {event_id} {sim_id}, traceback: {err}"
                 )
                 bad_events.append(f"{event_id}_{sim_id}")
-                event_star.get_first_sim_shower().set_parameter(
-                    shp.fail_mode, "interferometry"
-                )
+                # event_star.get_first_sim_shower().set_parameter(
+                #     shp.fail_mode, "interferometry"
+                # )
                 event_lofar.get_first_sim_shower().set_parameter(
                     shp.fail_mode, "interferometry"
                 )
 
         try:
-            star_dict[event_id][
-                sim_id
-            ] = event_star.get_first_sim_shower().get_parameters()
+            # star_dict[event_id][
+            #     sim_id
+            # ] = event_star.get_first_sim_shower().get_parameters()
 
             lofar_dict[event_id][
                 sim_id
             ] = event_lofar.get_first_sim_shower().get_parameters()
 
         except KeyError:
-            star_dict[event_id] = {}
-            star_dict[event_id][
-                sim_id
-            ] = event_star.get_first_sim_shower().get_parameters()
+            # star_dict[event_id] = {}
+            # star_dict[event_id][
+            #     sim_id
+            # ] = event_star.get_first_sim_shower().get_parameters()
 
             lofar_dict[event_id] = {}
             lofar_dict[event_id][
@@ -678,8 +788,8 @@ def generate_data(
         try:
             lofar_dict[event_id][f"{sim_id}_axis_pcov"] = lofar_ax_cov
             lofar_dict[event_id][f"{sim_id}_depth_pcov"] = lofar_depth_pcov
-            star_dict[event_id][f"{sim_id}_axis_pcov"] = star_ax_cov
-            star_dict[event_id][f"{sim_id}_depth_pcov"] = star_depth_pcov
+            # star_dict[event_id][f"{sim_id}_axis_pcov"] = star_ax_cov
+            # star_dict[event_id][f"{sim_id}_depth_pcov"] = star_depth_pcov
         except Exception as err:
             logger.exception(
                 f"Failed saving variances for {event_id} {sim_id}, traceback: {err}"
@@ -687,11 +797,11 @@ def generate_data(
 
         if (i % 25 == 0 and i != 0) or (i == len(event_files) - 1):
             logger.info(f"Dumping events -- Last event {event_id} {sim_id}")
-            with open(
-                output_dir / "data" / "star" / f"star_dump_{event_id}_{sim_id}.pkl",
-                "wb",
-            ) as f:
-                pkl.dump(star_dict, f)
+            # with open(
+            #     output_dir / "data" / "star" / f"star_dump_{event_id}_{sim_id}.pkl",
+            #     "wb",
+            # ) as f:
+            #     pkl.dump(star_dict, f)
 
             with open(
                 output_dir / "data" / "LOFAR" / f"lofar_dump_{event_id}_{sim_id}.pkl",
@@ -714,6 +824,10 @@ def apply_cut(
     cut_type: Literal["Cherenkov", "Percent", "SNR"],
     percent_cut: float = 0.05,
     snr_cut: float = 5,
+    radius: float = 1.5,
+    xmax: float = None,
+    zenith: float = None,
+    core: List[float] = None,
 ) -> NuRadioReco.framework.event.Event:
     """Applies a fluence cut on detectors containing a certain
     amount of the maximum fluence. Cherenkov-cone based,
@@ -834,6 +948,51 @@ def apply_cut(
 
         logger.info(f"Cut voltage traces for {cut_antennas} antennas")
 
+    elif cut_type == "Cherenkov_data":
+        logger.info(f"Calculating Cherenkov radius and applying {radius}*R_c cut...")
+        # 1. Calculate the altitude of the shower maximum
+        altitude_of_x_max = slant_depth_to_altitude(
+            xmax, zenith
+        )
+        logger.info(
+            f"  - Estimated altitude of shower maximum (Xmax): {altitude_of_x_max / units.km:.2f} km"
+        )
+        # 2. Calculate the Cherenkov angle in air
+        refractive_index_air = 1.000293
+        cherenkov_angle_rad = np.arccos(1 / refractive_index_air)
+        logger.info(
+            f"  - Cherenkov angle in air: {np.rad2deg(cherenkov_angle_rad):.2f} degrees"
+        )
+        # 3. Calculate the Cherenkov radius on the ground
+        cherenkov_radius_m = altitude_of_x_max * np.tan(cherenkov_angle_rad)
+        logger.info(
+            f"  - Projected Cherenkov radius at ground (R_c): {cherenkov_radius_m:.2f} m"
+        )
+        # 4. Define the cutoff radius
+        cutoff_radius = radius * cherenkov_radius_m
+        logger.info(f"  - Applying signal cut at {radius} * R_c = {cutoff_radius:.2f} m")
+        zeroed_antennas_count = 0
+        for station in event.get_stations():
+            station_id = station.get_id()
+            station_abs_pos = detector.get_absolute_position(station_id)
+            for channel in station.iter_channels():
+                channel_id = channel.get_id()
+                channel_pos = np.array([detector.get_channel(station_id, channel_id)["ant_position_x"],
+                    detector.get_channel(station_id, channel_id)["ant_position_y"],
+                    detector.get_channel(station_id, channel_id)["ant_position_z"],
+                    ])
+                antenna_abs_pos = channel_pos + station_abs_pos
+                distance_from_core = np.linalg.norm(
+                    antenna_abs_pos[:2] - core[:2]
+                )
+                if distance_from_core > cutoff_radius:
+                    channel.set_trace(
+                        np.zeros_like(channel.get_trace()), channel.get_sampling_rate()
+                    )
+                    zeroed_antennas_count += 1
+        logger.info(
+            f"  - Finished: Zeroed out the E-field traces for {zeroed_antennas_count} antennas beyond the cutoff radius."
+        )
     return event
 
 
@@ -877,6 +1036,9 @@ def get_filepaths(
             / fp.parts[-2]
             / f"DAT{sim_id}.long"
         )
+        # long_path = Path(
+        #     "/vol/astro5/lofar/tgottmer/coreas/sims/events/222848068/1/14/coreas"
+        #     ) / f"DAT{sim_id}.long"
         long_paths.append(long_path)
 
     return hdf5_paths, long_paths
@@ -1206,5 +1368,17 @@ def make_directories(output_dir: Path) -> None:
     os.makedirs(output_dir / "diagnostic_plots" / "traces", exist_ok=True)
     os.makedirs(output_dir / "diagnostic_plots" / "sum_traces", exist_ok=True)
     os.makedirs(output_dir / "plots", exist_ok=True)
+    py_dir = output_dir / "python_files"
+    os.makedirs(py_dir, exist_ok=True)  
+
+    shutil.copy("NuRadioMC/gen_data.py", py_dir)
+    shutil.copy("NuRadioMC/gen_data.sh", py_dir)
+    shutil.copy("NuRadioMC/gen_lofar_data.py", py_dir)
+    shutil.copy("NuRadioMC/lofar_processing.py", py_dir)
+    shutil.copy("NuRadioMC/pipeline.py", py_dir)
+    shutil.copy(
+        "NuRadioMC/NuRadioReco/modules/efieldRadioInterferometricReconstruction.py",
+        py_dir,
+    )
 
     return None

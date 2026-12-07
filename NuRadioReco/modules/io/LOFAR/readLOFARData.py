@@ -132,7 +132,7 @@ def lora_timestamp_to_blocknumber(
     if value < 0:
         raise ValueError("Event not in file.")
 
-    return int(value / block_size), int(value % block_size)
+    return int(value / block_size), int(value % block_size), value
 
 
 def LOFAR_event_id_to_unix(event_id):
@@ -324,7 +324,8 @@ class getLOFARtraces:
         packet = lora_timestamp_to_blocknumber(self.time_unix, self.time_ns, timestamp, sample_number,
                                                clock_offset=this_clock_offset, block_size=self.trace_length_nbins)
 
-        self.block_number, self.sample_number_in_block = packet
+        self.block_number, self.sample_number_in_block, value = packet
+        self.subsample_offset = (value - np.floor(value)) / (200 * units.MHz)
 
         self.alignment_shift = -(
                 self.trace_length_nbins // 2 - self.sample_number_in_block
@@ -767,7 +768,9 @@ class readLOFARData:
 
                 channel = NuRadioReco.framework.channel.Channel(channel_id, channel_group_id=channel_group)
                 channel.set_trace(this_trace, station_dict['metadata'][4])
-                channel.apply_time_shift(-1 * station_calibration_delays[channel_id]) # apply the calibration delays
+                # print(station_name, lofar_trace_access.subsample_offset, (station_calibration_delays[channel_id] + lofar_trace_access.subsample_offset))
+                channel.apply_time_shift(-1 * (station_calibration_delays[channel_id] + lofar_trace_access.subsample_offset)) # apply the calibration delays
+                # channel.apply_time_shift(-1 * (station_calibration_delays[channel_id])) # apply the calibration delays
                 station.add_channel(channel)
 
             # Check both channels from the flagged group IDs are removed from station

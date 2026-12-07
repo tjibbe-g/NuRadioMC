@@ -69,7 +69,10 @@ def get_signal(sum_trace, tstep=None, window_width=100 * units.ns, kind="power")
         sum_trace *= conversion_factor_integrated_signal * tstep
 
         if kind == "power":
-            # return sum of squares within signal window
+            # return sum of squares within signal window    
+            # start_idx = int(peak_idx - (35//tstep))
+            # end_idx = int(start_idx + window_width // tstep)
+            # return np.sum(sum_trace[start_idx:end_idx] ** 2)
             return np.sum(sum_trace[peak_idx-idx_width:peak_idx+idx_width] ** 2)
 
         elif kind == "hilbert_sum":
@@ -80,7 +83,7 @@ def get_signal(sum_trace, tstep=None, window_width=100 * units.ns, kind="power")
         sys.exit("get_signal(), kind = '{}' not supported".format(kind))
 
 
-def interfere_traces_rit(target_pos, positions, traces, times, tab):
+def interfere_traces_rit(target_pos, positions, traces, times, tab, interpolation_method="fourier"):
     """
     Shifts the waveforms of observers to the source location and sums them up.
 
@@ -108,7 +111,52 @@ def interfere_traces_rit(target_pos, positions, traces, times, tab):
     """
     tshifts = get_time_shifts_rit(target_pos, positions, tab)
     times_new = times - tshifts[:, None]
-    return interfere_traces_interpolation(traces, times_new)
+    # return interfere_traces_interpolation(traces, times_new)
+    if interpolation_method == "linear":
+        return interfere_traces_interpolation(traces, times_new)
+    if interpolation_method == "fourier":
+        return interfere_traces_fourier(traces, times_new)
+
+
+def interfere_traces_fourier(traces, times):
+    """Sum real traces on a common grid using fractional Fourier phase shifts.
+
+    Parameters
+    ----------
+    traces, times : array(n, m)
+        Real fields and already propagation-shifted timestamps, in NuRadioReco
+        units. All traces must have the same positive uniform sampling interval.
+        Start times may differ. No filtering or amplitude normalization is applied.
+
+    Returns
+    -------
+    sum_trace : array
+        Sum on a grid beginning one input-record length before the earliest
+        shifted timestamp, with a matching guard at the end. Padding reduces
+        periodic FFT boundary effects; fractional interpolation has sinc tails.
+    """
+    traces, times = np.asarray(traces), np.asarray(times)
+    if (traces.ndim != 2 or traces.shape != times.shape or
+            traces.shape[0] == 0 or traces.shape[1] < 2 or
+            not np.isrealobj(traces) or not np.all(np.isfinite(traces)) or
+            not np.all(np.isfinite(times))):
+        raise ValueError("Expected finite real traces and matching 2D timestamps")
+    dt = times[0, 1] - times[0, 0]
+    if dt <= 0 or not np.allclose(np.diff(times, axis=1), dt, rtol=1e-7, atol=1e-10 * abs(dt)):
+        raise ValueError("Fourier shifting requires a common uniform positive sampling interval")
+    starts = (times[:, 0] - times[:, 0].min()) / dt
+    integers = np.floor(starts).astype(int)
+    fractions = starts - integers
+    guard = traces.shape[1]
+    n = int(np.ceil(starts.max())) + traces.shape[1] + 2 * guard
+    frequencies = np.fft.rfftfreq(n, dt)
+    spectrum = np.zeros(len(frequencies), dtype=complex)
+    for trace, integer, fraction in zip(traces, integers, fractions):
+        padded = np.zeros(n)
+        padded[guard + integer:guard + integer + len(trace)] = trace
+        # Positive start offset delays the trace on the output grid.
+        spectrum += np.fft.rfft(padded) * np.exp(-2j * np.pi * frequencies * fraction * dt)
+    return np.fft.irfft(spectrum, n=n)
 
 
 def interfere_traces_plane(positions, traces, times, zenith, azimuth, n0=1.000292):

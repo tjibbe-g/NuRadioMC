@@ -463,7 +463,7 @@ class planeWaveDirectionFitter:
 
         axd['traces'].axvline(pulse_window_start, color='r')
         axd['traces'].axvline(pulse_window_end, color='r')
-        axd['traces'].set_xlim(pulse_window_start - 500, pulse_window_end + 500)
+        # axd['traces'].set_xlim(pulse_window_start - 5000, pulse_window_end + 5000)
         axd['traces'].set_xlabel('Sample index')
         axd['traces'].set_ylabel('Amplitude [mV]')
         axd['traces'].set_title(f'Good traces used in iteration {niter}')

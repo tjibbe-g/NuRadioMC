@@ -546,12 +546,19 @@ def getClockCorrections(antenna_set="LBA", time=1383264000 - 1000, metadata_dir=
             clockcorrection["CS501"] = 1.65797e-05
         else:
             clockcorrection = getClockCorrectionFromParsetAddition(metadata_dir)
-            clockcorrection["CS003"] = clockcorrection["CS003"] - 1.7e-9 + 2.0e-9
-            clockcorrection["CS004"] = clockcorrection["CS004"] - 9.5e-9 + 4.2e-9
-            clockcorrection["CS005"] = clockcorrection["CS005"] - 6.9e-9 + 0.4e-9
-            clockcorrection["CS006"] = clockcorrection["CS006"] - 8.3e-9 + 3.8e-9
-            clockcorrection["CS007"] = clockcorrection["CS007"] - 3.6e-9 + 3.4e-9
+            clockcorrection["CS002"] -= 1.78e-9
+            clockcorrection["CS003"] = clockcorrection["CS003"] - 1.7e-9 + 2.0e-9 - 0.55e-9
+            clockcorrection["CS004"] = clockcorrection["CS004"] - 9.5e-9 + 4.2e-9 + 4.05e-9
+            clockcorrection["CS005"] = clockcorrection["CS005"] - 6.9e-9 + 0.4e-9 + 3.02e-9
+            clockcorrection["CS006"] = clockcorrection["CS006"] - 8.3e-9 + 3.8e-9 - 0.44e-9
+            clockcorrection["CS007"] = clockcorrection["CS007"] - 3.6e-9 + 3.4e-9 - 4.29e-9
             clockcorrection["CS011"] = clockcorrection["CS011"] - 18.7e-9 + 0.6e-9
+            # clockcorrection["CS003"] = clockcorrection["CS003"] - 1.7e-9 + 2.0e-9
+            # clockcorrection["CS004"] = clockcorrection["CS004"] - 9.5e-9 + 4.2e-9
+            # clockcorrection["CS005"] = clockcorrection["CS005"] - 6.9e-9 + 0.4e-9
+            # clockcorrection["CS006"] = clockcorrection["CS006"] - 8.3e-9 + 3.8e-9
+            # clockcorrection["CS007"] = clockcorrection["CS007"] - 3.6e-9 + 3.4e-9
+            # clockcorrection["CS011"] = clockcorrection["CS011"] - 18.7e-9 + 0.6e-9
 
     # Old values were
     elif "HBA" in antenna_set:

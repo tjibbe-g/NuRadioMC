@@ -12,6 +12,7 @@ import pickle as pkl
 from pathlib import Path
 from astropy.time import Time
 from typing import Literal
+from scipy.signal import hilbert
 
 import NuRadioReco.modules.eventTypeIdentifier
 from NuRadioReco.utilities import units
@@ -32,6 +33,8 @@ from NuRadioReco.modules.LOFAR import (
     stationPulseFinder,
     planeWaveDirectionFitter_LOFAR,
 )
+from NuRadioReco.modules.LOFAR.beacon_cal import beacon_in_memory as bim
+from NuRadioReco.modules.LOFAR.beacon_cal import lofar_beacon_calibration as lbc
 from NuRadioReco.modules.efieldRadioInterferometricReconstruction import (
     efieldInterferometricDepthReco,
     efieldInterferometricAxisReco,
@@ -103,20 +106,69 @@ def get_sim_files(
     return final_files
 
 
+def snr_and_noise(event, t_expected, n_noise=16384, search=50.0, guard=300.0, edge_frac=0.1,
+                  robust=False):
+    """SNR per channel and a noise block per channel from one common window.
+ 
+    t_expected : expected pulse time in ns, per channel ({cid: t}) or one number for the event.
+                 With one number, widen `search` to cover the arrival spread across the array
+                 (several hundred ns at larger zenith angles).
+    The window ends `guard` ns before the earliest pulse peak in the event and has n_noise
+    samples; if the trace is too short it is shortened (with a printed note).
+    Returns
+      snr   : {cid: (snr, envelope_peak, noise_rms)}
+      noise : {cid: block (n samples, mean removed)}
+      info  : {"t_start", "dt", "n", "max_misalignment_ns"}
+    """
+    ch = {c: (np.asarray(v["time"], float), np.asarray(v["trace"], float)) for c, v in event.items()}
+    t_pk, env_pk = {}, {}
+    for c, (t, v) in ch.items():
+        env = np.abs(hilbert(v))
+        te = t_expected[c] if isinstance(t_expected, dict) else t_expected
+        near = np.flatnonzero(np.abs(t - te) <= search)
+        k = near[np.argmax(env[near])]
+        t_pk[c], env_pk[c] = t[k], env[k]
+    dt = np.median(np.diff(next(iter(ch.values()))[0]))
+    t_end = min(t_pk.values()) - guard
+    t_first = max(t[0] + edge_frac * (t[-1] - t[0]) for t, _ in ch.values())   # after the edge taper
+    n = min(n_noise, int((t_end - t_first) // dt))
+    if n < 2000:
+        raise ValueError(f"only {n} pulse-free samples before the pulse; lower guard or edge_frac")
+    if n < n_noise:
+        print(f"note: noise window shortened to {n} samples")
+    t_start = t_end - n * dt
+    noise, snr, mis = {}, {}, []
+    for c, (t, v) in ch.items():
+        i0 = int(np.searchsorted(t, t_start))
+        mis.append(abs(t[i0] - t_start))
+        x = v[i0:i0 + n] - v[i0:i0 + n].mean()
+        rms = 1.4826 * np.median(np.abs(x)) if robust else np.sqrt(np.mean(x ** 2))
+        noise[c], snr[c] = x, (env_pk[c] / rms, env_pk[c], rms)
+    spread = float(np.max(mis) - np.min(mis))
+    if spread > 0.05 * dt:
+        print(f"note: channel time axes differ by up to {spread:.2f} ns within a sample; "
+              "the blocks are aligned to the nearest sample")
+    return snr, noise, {"t_start": t_start, "dt": dt, "n": n, "max_misalignment_ns": spread}
+
+
 def lofar_data_processing(
-    df: pd.DataFrame, output_dir: Path, sim_files: dict, snr: float, write_out: bool=False, use_simulations: bool=True
+    df: pd.DataFrame,
+    output_dir: Path,
+    sim_files: dict,
+    snr: float,
+    write_out: bool = False,
+    use_simulations: bool = True,
+    station_set: list = [
+        "CS002",
+        "CS003",
+        "CS004",
+        "CS005",
+        "CS006",
+        "CS007",
+    ],
 ) -> None:
     det = detector.Detector(LOFAR_PATH, source="json", antenna_by_depth=False)
-    reader = readLOFARData.readLOFARData(
-        restricted_station_set=[
-            "CS002",
-            "CS003",
-            "CS004",
-            "CS005",
-            "CS006",
-            "CS007",
-        ]
-    )
+    reader = readLOFARData.readLOFARData(restricted_station_set=station_set)
     eventTypeIdentifier = NuRadioReco.modules.eventTypeIdentifier.eventTypeIdentifier()
     rfi_filter = stationRFIFilter.stationRFIFilter()
     bandpass_filter = channelBandPassFilter.channelBandPassFilter()
@@ -129,6 +181,7 @@ def lofar_data_processing(
     diagnostic_dir = output_dir / "diagnostic_plots"
     nur_dir = output_dir / "nur"
     py_dir = output_dir / "python_files"
+    timing_dir = output_dir / "timing"
     data_dict = {}
 
     interferometric_depth_module = efieldInterferometricDepthReco()
@@ -137,10 +190,12 @@ def lofar_data_processing(
     axis_reco.begin(debug=False)
 
     os.makedirs(output_dir, exist_ok=True)
+    os.makedirs(output_dir.parent / "logs", exist_ok=True)
     os.makedirs(diagnostic_dir, exist_ok=True)
     os.makedirs(nur_dir, exist_ok=True)
     os.makedirs(output_dir / "pickle", exist_ok=True)
     os.makedirs(py_dir, exist_ok=True)
+    os.makedirs(timing_dir, exist_ok=True)
 
     # Copy relevant pythoon files containing all parameters as i forget
     shutil.copy("NuRadioMC/gen_data.py", py_dir)
@@ -159,33 +214,29 @@ def lofar_data_processing(
         det.update(Time(LOFAR_event_id_to_unix(event_id), format="unix"))
 
         try:
-            reader.begin(event_id)
+            reader.begin(event_id, logger_level=logging.INFO)
         except FileNotFoundError:
             logger.warning(f"Couldn't find file for {event_id}")
             reader = readLOFARData.readLOFARData(
-                restricted_station_set=[
-                    "CS002",
-                    "CS003",
-                    "CS004",
-                    "CS005",
-                    "CS006",
-                    "CS007",
-                ]
+                restricted_station_set=station_set,
             )
             continue
         except ValueError:
             logger.warning(f"Error during reading of event {event_id}")
-            reader = readLOFARData.readLOFARData(
-                restricted_station_set=[
-                    "CS002",
-                    "CS003",
-                    "CS004",
-                    "CS005",
-                    "CS006",
-                    "CS007",
-                ]
-            )
+            reader = readLOFARData.readLOFARData(restricted_station_set=station_set)
             continue
+
+        # Get dirty long traces for timing calibration
+        dirty_evt = next(reader.run(det, trace_length=262144))
+        dirty_trace_dict = {}
+        for station_id in dirty_evt.get_station_ids():
+            for channel_id in dirty_evt.get_station(station_id).get_channel_ids():
+                channel = dirty_evt.get_station(station_id).get_channel(channel_id)
+                dirty_trace_dict[channel_id] = {
+                    "trace": channel.get_trace().astype(np.float16),
+                    "time": channel.get_times().astype(np.float32),
+                }
+        del dirty_evt
 
         evt = next(reader.run(det))
 
@@ -231,12 +282,28 @@ def lofar_data_processing(
         pulse_finder.begin()
         pulse_finder.run(evt, det)
         pulse_finder.end()
-
+        event_dict = {}
+        for station in evt.get_stations():
+            for ch in station.iter_channels():
+                event_dict[ch.get_id()] = {"trace": ch.get_trace(), "time": ch.get_times()}
+        snrs, noise_blocks, info = snr_and_noise(event_dict, next(iter(event_dict.values()))["time"][32768], search=1e4)
+        ch_params = {"snrs": snrs, "noise": noise_blocks, "info": info}
+        
         # Upsample to 0.4 GHz
+        logger.info("Resampling...")
         resampler.begin()
         for station in evt.get_stations():
-            resampler.run(evt, station, det, sampling_rate=0.4 * units.GHz)
+            resampler.run(evt, station, det, sampling_rate=0.8 * units.GHz)
         resampler.end()
+
+        clean_trace_dict = {}
+        for station_id in evt.get_station_ids():
+            for channel_id in evt.get_station(station_id).get_channel_ids():
+                channel = evt.get_station(station_id).get_channel(channel_id)
+                clean_trace_dict[channel_id] = {
+                    "trace": channel.get_trace(),
+                    "time": channel.get_times(),
+                }
 
         evt.get_first_shower().set_parameter(shp.azimuth, series.at["azimuth"])
         evt.get_first_shower().set_parameter(shp.zenith, series.at["zenith"])
@@ -255,8 +322,50 @@ def lofar_data_processing(
             event_writer.begin(str(nur_dir / f"{event_id}.nur"))
             event_writer.run(evt)
 
-        logger.info("Cutting on snr...")
-        evt = pipeline.apply_cut(evt, det, "SNR", snr_cut=snr)
+        logger.info("Timing calibration...")
+        with open("/vol/astro5/lofar/tgottmer/test_traces/positions.pkl", "rb") as file:
+            positions = pkl.load(file)
+
+        # Best-known shower core of THIS event, (x, y) in metres, in the same frame as positions[c]["json"]
+        core = (series.at["core_x"], series.at["core_y"])
+
+        cal, corr, notes = bim.calibrate(
+            clean_trace_dict, dirty_trace_dict, positions, core=core
+        )
+        calibrated = lbc.apply_corrections(clean_trace_dict, corr)
+        calibrated = {
+            c: v for c, v in calibrated.items() if corr.get(str(c), (0.0, 1))[1] != 0
+        }
+
+        with open(timing_dir / f"cal_{event_id}.pkl", "wb") as file:
+            pkl.dump(cal, file)
+        with open(timing_dir / f"corr_{event_id}.pkl", "wb") as file:
+            pkl.dump(corr, file)
+        with open(timing_dir / f"notes_{event_id}.pkl", "wb") as file:
+            pkl.dump(notes, file)
+
+        # Make timing calibrated event (unchanged)
+        for station_id in evt.get_station_ids():
+            station = evt.get_station(station_id)
+            for channel_id in station.get_channel_ids():
+                if channel_id not in calibrated:
+                    station.remove_channel(channel_id)
+                else:
+                    station.get_channel(channel_id).set_trace(
+                        calibrated[channel_id]["trace"], sampling_rate="same"
+                    )
+ 
+
+        logger.info("Cutting on Cherenkov radius...")
+        evt = pipeline.apply_cut(
+            evt, 
+            det, 
+            "Cherenkov_data", 
+            radius=1.5, 
+            xmax=650, 
+            zenith=series.at["zenith"],
+            core=[series.at["core_x"], series.at["core_y"]]
+        )
 
         try:
             logger.info("Running axis interferometry...")
@@ -268,9 +377,12 @@ def lofar_data_processing(
                 use_voltage_traces=True,
                 n_samples=2048,
                 cross_section_size=200,
-                cross_section_spacing=[10, 10, 10, 10, 10],
+                cross_section_spacing=[10, 10, 10, 10, 10, 10],
                 depths=[400, 500, 600, 700, 800, 900],
                 bootstrap=True,
+                single_polarization=True,
+                hist_reject=True,
+                all_traces=False,
             )
 
             logger.info("Running depth interferometry...")
@@ -282,9 +394,12 @@ def lofar_data_processing(
                 use_voltage_traces=True,
                 n_samples=1024,
                 use_interferometric_axis=True,
+                single_polarization=True,
+                hist_reject=True,
+                all_traces=False,
             )
-        except RuntimeError:
-            logger.warning(f"RuntimeError during interferometry of {event_id}")
+        except Exception as err:
+            logger.exception(f"Failed interferometry for {event_id}, traceback: {err}")
 
         try:
             data_dict[event_id] = evt.get_first_shower().get_parameters()
@@ -297,8 +412,26 @@ def lofar_data_processing(
             data_dict[f"{event_id}_depth_cov"] = (
                 interferometric_depth_module._peak_fit_pcov
             )
+            long_profile_plot = interferometric_depth_module._long_profile_plot
+            init_sum_trace = interferometric_depth_module._initial_sum_trace
+            # final_sum_trace = interferometric_depth_module._final_sum_trace commented out as this causes errors if interferometry has failed
+
+            long_profile_plot.suptitle(f"Longitudonal profile ID {event_id} {sim_id}")
+            init_sum_trace.suptitle(f"Initial sum trace ID {event_id} {sim_id}")
+            # final_sum_trace.suptitle(f"Final sum trace ID {event_id} {sim_id}")
+
+            long_profile_plot.savefig(output_dir / f"{event_id}_{sim_id}.png")
+            init_sum_trace.savefig(
+                diagnostic_dir / f"init_sum_trace_{event_id}_{sim_id}.png"
+            )
+            # final_sum_trace.savefig(
+            #     diagnostic_dir / f"final_sum_trace_{event_id}_{sim_id}.png"
+            # )
+            plt.close(long_profile_plot)
+            plt.close(init_sum_trace)
+            # plt.close(final_sum_trace)
         except AttributeError:
-            logger.info(f"Wasn't able to store covariances for event {event_id}")
+            logger.info(f"Wasn't able to store covariances and/or profiles for event {event_id}")
 
         logger.info(f"Dumping event -- Last event {event_id}")
         with open(
@@ -309,24 +442,7 @@ def lofar_data_processing(
 
         data_dict = {}
 
-        long_profile_plot = interferometric_depth_module._long_profile_plot
-        init_sum_trace = interferometric_depth_module._initial_sum_trace
-        final_sum_trace = interferometric_depth_module._final_sum_trace
 
-        long_profile_plot.suptitle(f"Longitudonal profile ID {event_id} {sim_id}")
-        init_sum_trace.suptitle(f"Initial sum trace ID {event_id} {sim_id}")
-        # final_sum_trace.suptitle(f"Final sum trace ID {event_id} {sim_id}")
-
-        long_profile_plot.savefig(output_dir / f"{event_id}_{sim_id}.png")
-        init_sum_trace.savefig(
-            diagnostic_dir / f"init_sum_trace_{event_id}_{sim_id}.png"
-        )
-        # final_sum_trace.savefig(
-        #     diagnostic_dir / f"final_sum_trace_{event_id}_{sim_id}.png"
-        # )
-        plt.close(long_profile_plot)
-        plt.close(init_sum_trace)
-        plt.close(final_sum_trace)
         if use_simulations:
             logger.info("Generating simulation data...")
             pipeline.generate_data(
@@ -335,5 +451,9 @@ def lofar_data_processing(
                 output_dir.parents[0] / "sim",
                 [2, 3, 4, 5, 6, 7],
                 core_position=[series.at["core_x"], series.at["core_y"]],
+                snr_cut=snr,
+                timing_jitter=None,
+                add_noise=True,
+                ch_params=ch_params,
             )
     interferometric_depth_module.end()

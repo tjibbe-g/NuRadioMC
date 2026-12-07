@@ -309,6 +309,8 @@ class TBBData_Dal1:
                 self.calibrationDelays[i] = self.file[self.stationKey][dipole].attrs[
                     "DIPOLE_CALIBRATION_DELAY_VALUE"
                 ]
+        else:
+            logger.warning("No calibration delays are present for event")
 
         # get the offset, in number of samples, needed so that each antenna starts at the same time #
         self.nominal_sample_number = np.max(self.SampleNumbers)
@@ -494,7 +496,7 @@ class MultiFile_Dal1:
         Also, polarization_flips, bad_antennas, additional_ant_delays, and station_delay can now be strings
         that are file names. If this is the case, they will be read automatically
         """
-
+        logger.setLevel(logging.INFO)
         self.metadata_dir = metadata_dir
         self.files = [
             TBBData_Dal1(fname, force_metadata_ant_pos, metadata_dir=self.metadata_dir)
@@ -874,6 +876,8 @@ class MultiFile_Dal1:
 
         for TBB_file in self.files:
             ret = TBB_file.get_timing_callibration_delays(force_file_delays)
+            if TBB_file.have_metadata:
+                logger.info("Calibration data present in file")
             if ret is None:
                 return None
 

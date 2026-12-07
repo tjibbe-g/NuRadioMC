@@ -380,6 +380,9 @@ class efieldInterferometricDepthReco:
         n_samples=None,
         use_interferometric_axis=False,
         tolerance=1.2e3,
+        single_polarization=False,
+        hist_reject=True,
+        all_traces=False
     ):
         """
         Run interferometric reconstruction of depth of coherent signal.
@@ -437,9 +440,9 @@ class efieldInterferometricDepthReco:
             use_voltage_traces,
             n_samples,
             tolerance,
-            single_polarization=True,
-            hist_reject=True,
-            all_traces=True,
+            single_polarization,
+            hist_reject,
+            all_traces,
         )
 
         if long_plot:
@@ -825,9 +828,10 @@ class efieldInterferometricAxisReco(efieldInterferometricDepthReco):
         )
 
         if is_mc:
-            core_inital = cs.transform_from_vxB_vxvxB_2D(
-                np.array([np.random.normal(0, 100), np.random.normal(0, 100), 0]), core
-            )
+            # core_inital = cs.transform_from_vxB_vxvxB_2D(
+            #     np.array([np.random.normal(0, 100), np.random.normal(0, 100), 0]), core
+            # )
+            core_inital = np.array([core[0] + np.random.normal(0, 10), core[1] + np.random.normal(0, 25), core[2]])
 
         deg_resolution = np.deg2rad(0.005)
         init_found_points = []
@@ -925,12 +929,18 @@ class efieldInterferometricAxisReco(efieldInterferometricDepthReco):
         found_points = np.array(found_points)
         weights = np.array(weights)
 
+        axis_bounds = np.deg2rad(0.5)
+        core_bounds = 25
         popt, self._axis_pcov = curve_fit(
             interferometry.fit_axis,
             found_points[:, -1],
             found_points.flatten(),
             sigma=np.amax(weights) / np.repeat(weights, 3),
-            p0=[zenith_inital, azimuth_inital, 0, 0],
+            p0=[zenith_inital, azimuth_inital, core_inital[0], core_inital[1]],
+            # bounds=(
+            #     (zenith_inital-axis_bounds, azimuth_inital-axis_bounds, core[0]-core_bounds, core[1]-core_bounds),
+            #     (zenith_inital+axis_bounds, azimuth_inital+axis_bounds, core[0]+core_bounds, core[1]+core_bounds)
+            # )
         )
         direction_rec = hp.spherical_to_cartesian(*popt[:2])
         core_rec = interferometry.fit_axis(np.array([core[-1]]), *popt)
@@ -951,6 +961,9 @@ class efieldInterferometricAxisReco(efieldInterferometricDepthReco):
         depths=[500, 600, 700, 800, 900, 1000],
         tolerance=1.2e3,
         bootstrap=False,
+        single_polarization=False,
+        hist_reject=True,
+        all_traces=False
     ):
         """
         Run interferometric reconstruction of depth of coherent signal.
@@ -999,10 +1012,11 @@ class efieldInterferometricAxisReco(efieldInterferometricDepthReco):
             use_voltage_traces,
             n_samples,
             tolerance,
-            single_polarization=True,
-            hist_reject=True,
-            all_traces=True,
+            single_polarization,
+            hist_reject,
+            all_traces,
         )
+        
 
         direction_rec, core_rec = self.reconstruct_shower_axis(
             traces_vxB,
@@ -1179,7 +1193,7 @@ def get_station_data(
         if use_MC_pulses:
             station = station.get_sim_station()
 
-        if single_polarization:
+        if use_voltage_trace and single_polarization:
             channels_in_station = det.get_channel_ids(station.get_id())
 
             for i in range(0, len(channels_in_station), 2):
@@ -1318,16 +1332,26 @@ def get_station_data(
                 # break  # just take the first efield. TODO: Improve this
 
     # pos.append(det.get_absolute_position(station.get_id()))
-    # Pad length of inhomogeneaus arrays before np.array'ing them
-    max_len = np.max([arr.shape[0] for arr in x_channels])
-    x_channels = np.array(
-        [np.pad(channel, (0, max_len - channel.shape[0])) for channel in x_channels]
-    )
-    y_channels = np.array(
-        [np.pad(channel, (0, max_len - channel.shape[0])) for channel in y_channels]
-    )
+    if use_voltage_trace:
+        # Pad length of inhomogeneaus arrays before np.array'ing them
+        max_len = np.max([arr.shape[0] for arr in x_channels])
+        x_channels = np.array(
+            [np.pad(channel, (0, max_len - channel.shape[0])) for channel in x_channels]
+        )
+        y_channels = np.array(
+            [np.pad(channel, (0, max_len - channel.shape[0])) for channel in y_channels]
+        )
+    else:
+        max_len = np.max([len(trace) for trace in final_traces])
+        final_traces = np.array(
+            [np.pad(channel, (0, max_len - channel.shape[0])) for channel in final_traces]
+        )
+        times = np.array(
+            [np.pad(channel, (0, max_len - channel.shape[0])) for channel in times]
+        )
 
-    if single_polarization:
+
+    if use_voltage_trace and single_polarization:
         if x_channels.max(axis=1).mean() > y_channels.max(axis=1).mean():
             final_traces = x_channels
             times = np.array(
@@ -1382,7 +1406,7 @@ def get_station_data(
     if single_polarization:
         return final_traces, times, pos, stations
     else:
-        return final_traces, times, pos
+        return final_traces, times, pos, None
 
 
 def window_trace(trace: np.ndarray, time: np.ndarray, n_sampling: int):
