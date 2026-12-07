@@ -69,7 +69,7 @@ Before you make a pull request, make sure that your code:
 * is clearly documented - functions should have
   :ref:`correctly written docstrings <Introduction/pages/contributing:Writing docstrings>`
   , and comments where appropriate.
-* is reflected in the **changelog**
+* is reflected in the **changelog** where the pull request template asks for it
 * (**Only for a new release to** ``master``) appropriately updates the
   :ref:`version number <Introduction/pages/contributing:Update the version number / dependencies>`.
 
@@ -81,6 +81,29 @@ You will only be able to merge your pull request once:
 * One of the core developers has approved your pull request. **Please wait at least 24 hours to merge your pull request,
   even if it has been approved, so that other developers may also have a look - they might find something the first reviewer
   missed!**
+
+Test coverage
+-------------
+Every CI run measures Python code coverage across all of the `test jobs <https://github.com/nu-radio/NuRadioMC/actions/workflows/run_tests.yaml>`_.
+Since most tests invoke plain scripts rather than a single ``pytest`` run, coverage is collected via
+`coverage.py's subprocess measurement <https://coverage.readthedocs.io/en/latest/subprocess.html>`_: the shared
+``setup-python-env`` action (``.github/actions/setup-python-env``) installs a ``.pth`` hook that transparently starts
+coverage in every Python process spawned during a job. Each job uploads its own coverage data as an artifact
+(``.github/actions/upload-coverage-data``); a final ``coverage`` job in ``main.yaml`` combines all of them and reports
+the result using `python-coverage-comment-action <https://github.com/py-cov-action/python-coverage-comment-action>`_,
+which:
+
+* posts a comment on pull requests showing diff coverage (whether the lines changed in the PR are covered by tests),
+* updates the coverage badge and HTML report on the ``python-coverage-comment-action-data`` branch after each push to ``develop``.
+
+Coverage measurement is currently informational only - it does not block merging on a minimum threshold.
+
+Code compiled with numba (``jit``/``njit``, e.g. in the analytic ray tracers or the ARZ model) runs as machine code,
+which coverage.py cannot trace: these lines are reported as not covered even if the tests execute them. With the
+environment variable ``NUMBA_DISABLE_JIT=1``, numba does not compile and the same code runs as python. Hence, tests
+that exercise numba-compiled code additionally run with ``NUMBA_DISABLE_JIT=1`` in CI (e.g. the signal propagation
+tests and the ARZ test). If you add numba-compiled code, make sure that one of these runs executes it, or add a step
+for its test in ``run_tests.yaml``.
 
 Coding conventions
 ------------------

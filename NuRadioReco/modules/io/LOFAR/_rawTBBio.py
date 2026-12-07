@@ -308,7 +308,7 @@ class TBBData_Dal1:
             for i, dipole in enumerate(self.dipoleNames):
                 self.calibrationDelays[i] = self.file[self.stationKey][dipole].attrs[
                     "DIPOLE_CALIBRATION_DELAY_VALUE"
-                ]
+                ][0]
         else:
             logger.warning("No calibration delays are present for event")
 

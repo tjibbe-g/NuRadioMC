@@ -81,6 +81,8 @@ class ray_tracing_base:
 
         self._X1 = None
         self._X2 = None
+        self._X1_input = None  # used for caching
+        self._X2_input = None
         self._results = None
 
     def _set_arguments(self, n_frequencies_integration, n_reflections, attenuation_model):
@@ -125,23 +127,48 @@ class ray_tracing_base:
         if self._attenuation_model is None:
             self._attenuation_model = attenuation_model or 'SP1'
 
-        if self._n_reflections:
-            if not hasattr(self._medium, "reflection") or self._medium.reflection is None:
+        # remember the requested number of reflections before any medium-dependent adjustments are
+        # made. The effective number of reflections is re-evaluated whenever the medium is updated
+        # (see `set_medium`), which requires access to the originally requested value.
+        self._n_reflections_requested = self._n_reflections
+        self._update_n_reflections()
+
+    def _update_n_reflections(self):
+        """ Helper function to keep the effective number of bottom reflections consistent
+        with the current medium.
+
+        Rays can only reflect off the bottom if the medium has a reflective layer. If the
+        current medium does not have one, the effective number of reflections
+        (``self._n_reflections``) is set to zero; otherwise, the requested number of
+        reflections (``self._n_reflections_requested``) is used.
+        """
+        if self._n_reflections_requested and (
+                not hasattr(self._medium, "reflection") or self._medium.reflection is None):
+            # warn only if the effective value actually changes to avoid repeated
+            # warnings when updating media without a reflective layer
+            if self._n_reflections:
                 self.__logger.warning(
                     "Ray paths with bottom reflections requested but medium does "
                     "not have any reflective layer, setting number of reflections to zero.")
-                self._n_reflections = 0
+            self._n_reflections = 0
+        else:
+            self._n_reflections = self._n_reflections_requested
 
     def reset_solutions(self):
         self._X1 = None
         self._X2 = None
+        self._X1_input = None
+        self._X2_input = None
         self._results = None
 
     def set_start_and_end_point(self, x1, x2):
         """
-        Set the start and end points between which raytracing solutions shall be found
-        It is recommended to also reset the solutions from any previous raytracing to avoid
-        confusing them with the current solution
+        Set the start and end points between which raytracing solutions shall be found.
+
+        If the start and end points are identical to those of the previous ray tracing,
+        the existing solutions are kept and `find_solutions` will not recalculate them
+        (relevant e.g. if several showers are simulated at the same position).
+        Call `reset_solutions` before this function to force a recalculation.
 
         Parameters
         ----------
@@ -149,16 +176,62 @@ class ray_tracing_base:
             start point of the ray
         x2: np.array of shape (3,), default unit
             stop point of the ray
+
+        Returns
+        -------
+        geometry_changed: bool
+            False if the start and end points are unchanged with respect to the previous
+            ray tracing (in which case the existing solutions are kept), True otherwise.
         """
+        x1 = np.array(x1, dtype=float)
+        x2 = np.array(x2, dtype=float)
+        if (self._results is not None and self._X1_input is not None
+                and np.array_equal(x1, self._X1_input) and np.array_equal(x2, self._X2_input)):
+            self.__logger.debug("start and end points are unchanged, keeping existing ray tracing solutions")
+            return False
+
         self.reset_solutions()
-        self._X1 = np.array(x1, dtype =float)
-        self._X2 = np.array(x2, dtype = float)
+        # keep a copy of the unmodified input points to detect geometry changes
+        # (subclasses may modify self._X1/self._X2, e.g., swap them)
+        self._X1_input = x1
+        self._X2_input = x2
+        self._X1 = np.copy(x1)
+        self._X2 = np.copy(x2)
         if (self._n_reflections):
             if (self._X1[2] < self._medium.reflection or self._X2[2] < self._medium.reflection):
                 self.__logger.error("start or stop point is below the reflective bottom layer at {:.1f}m".format(
                     self._medium.reflection / units.m))
                 raise AttributeError("start or stop point is below the reflective bottom layer at {:.1f}m".format(
                     self._medium.reflection / units.m))
+
+        return True
+
+    def set_medium(self, medium):
+        """
+        Update the medium in which rays are propagated.
+
+        Existing ray tracing solutions are invalidated (they are only valid for
+        the medium they were calculated in); call `set_start_and_end_point` and
+        `find_solutions` again afterwards. Passing the same medium object as the
+        current one is a no-op and keeps existing solutions.
+
+        The base class implementation only replaces the medium reference (and
+        adjusts the number of bottom reflections); subclasses that cache
+        medium-derived quantities have to extend this function accordingly.
+
+        Parameters
+        ----------
+        medium: medium class
+            class describing the index-of-refraction profile
+        """
+        if medium is self._medium:
+            self.__logger.debug("medium is unchanged, keeping existing ray tracing solutions")
+            return
+
+        self.__logger.debug("updating medium, resetting ray tracing solutions")
+        self._medium = medium
+        self._update_n_reflections()
+        self.reset_solutions()
 
     def use_optional_function(self, function_name, *args, **kwargs):
         """

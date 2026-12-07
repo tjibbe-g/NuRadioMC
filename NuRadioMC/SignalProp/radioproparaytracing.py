@@ -107,6 +107,13 @@ class radiopropa_ray_tracing(ray_tracing_base):
                          config=config,
                          detector=detector)
 
+        if self._n_reflections > 0:
+            msg = ("Bottom reflections (n_reflections > 0) are not supported by the RadioPropa ray tracer: "
+                   "RadioPropa does not count the reflections off a reflective layer. "
+                   "Use the analytic ray tracer for ice models with a reflective bottom.")
+            self.__logger.error(msg)
+            raise NotImplementedError(msg)
+
         self.set_config(config=config)
         self._ice_model = self._medium.get_ice_model_radiopropa()
 
@@ -133,18 +140,41 @@ class radiopropa_ray_tracing(ray_tracing_base):
         """
         Set the start and end points of the raytracing
 
+        If the start and end points are identical to those of the previous ray tracing,
+        the existing solutions are kept and `find_solutions` will not recalculate them.
+        Call `reset_solutions` before this function to force a recalculation.
+
         Parameters
         ----------
         x1: 3dim np.array
             start point of the ray
         x2: 3dim np.array
             stop point of the ray
+
+        Returns
+        -------
+        geometry_changed: bool
+            False if the start and end points are unchanged with respect to the previous
+            ray tracing (in which case the existing solutions are kept), True otherwise.
         """
+        z_surface = self._medium.z_air_boundary
+        if x1[2] > z_surface or x2[2] > z_surface:
+            # the travel time of rays crossing the ice surface is wrong and depends on the direction,
+            # see https://github.com/nu-radio/NuRadioMC/issues/968
+            msg = ("Start or end points above the ice surface are not supported by the RadioPropa ray tracer "
+                   f"(z_start = {x1[2] / units.m:.2f} m, z_end = {x2[2] / units.m:.2f} m, "
+                   f"surface at {z_surface / units.m:.2f} m).")
+            self.__logger.error(msg)
+            raise NotImplementedError(msg)
+
         self._source = x1
         self._antenna = x2
 
-        super().set_start_and_end_point(x1, x2)
+        if not super().set_start_and_end_point(x1, x2):
+            return False
+
         self.set_iterative_step_sizes(step_zeniths=self._step_zeniths) #if auto is on this set the automated step size, otherwise nothing happens
+        return True
 
     def set_shower_axis(self, shower_axis):
         """
@@ -155,7 +185,14 @@ class radiopropa_ray_tracing(ray_tracing_base):
         shower_axis: np.array of shape (3,), default unit
             the direction of the shower in cartesian coordinates
         """
-        self._shower_axis = shower_axis / np.linalg.norm(shower_axis)
+        shower_axis = shower_axis / np.linalg.norm(shower_axis)
+        if self._shower_axis is not None and not np.array_equal(shower_axis, self._shower_axis):
+            # the solutions can depend on the shower axis (rays are preselected with a viewing angle
+            # cut around the cherenkov angle), so existing solutions have to be recalculated
+            self._results = None
+            self._rays = None
+
+        self._shower_axis = shower_axis
 
     def set_iterative_sphere_sizes(self, sphere_sizes=None):
         """
@@ -243,9 +280,13 @@ class radiopropa_ray_tracing(ray_tracing_base):
     def raytracer_iterative(self, n_reflections=0):
         """
         Uses RadioPropa to find all the numerical ray tracing solutions between sphere X1 and X2.
-        If reflections is bigger than 0, also bottom reflected rays are searched for with a max
-        of n_reflections of the bottom
+        Bottom reflections (n_reflections > 0) are not supported and raise a NotImplementedError.
         """
+        if n_reflections > 0:
+            msg = "Bottom reflections (n_reflections > 0) are not supported by the RadioPropa ray tracer."
+            self.__logger.error(msg)
+            raise NotImplementedError(msg)
+
         try:
             X1 = self._X1 * (radiopropa.meter/units.meter)
             X2 = self._X2 * (radiopropa.meter/units.meter)
@@ -268,27 +309,6 @@ class radiopropa_ray_tracing(ray_tracing_base):
         ## regions of theta with posible solutions (radians)
         launch_lower = [0]
         launch_upper = [theta_direct + delta_theta] # below theta_direct no solutions are possible without upward reflections
-
-        if n_reflections > 0:
-            if self.medium.reflection is None:
-                self.__logger.error("a solution for {:d} reflection(s) off the bottom reflective layer is requested,"
-                                    +"but ice model does not specify a reflective layer".format(n_reflections))
-                raise AttributeError("a solution for {:d} reflection(s) off the bottom reflective layer is requested,"
-                                    +"but ice model does not specify a reflective layer".format(n_reflections))
-            else:
-                z_refl = self._medium.reflection
-                rho_channel = np.linalg.norm(u)
-                if self._X2[2] > self._X1[2]:
-                    z_up = self._X2[2]
-                    z_down = self._X1[2]
-                else:
-                    z_up = self._X1[2]
-                    z_down = self._X2[2]
-                rho_bottom = (rho_channel * (z_refl - z_down)) / (2*z_refl - z_up - z_down)
-                alpha = np.arctan((z_down - z_refl)/rho_bottom)
-                ## when reflection on the bottom are allowed, a initial region for theta from 180-alpha to 180 degrees is added
-                launch_lower.append(((np.pi/2 + alpha) - 2*abs(self.delta_theta_bottom(dz=self._sphere_sizes[0], z_refl=z_refl) / units.radian)))
-                launch_upper.append(np.pi)
 
         for s,sphere_size in enumerate(self._sphere_sizes):
             sphere_size = sphere_size * (radiopropa.meter/units.meter)
@@ -349,14 +369,7 @@ class radiopropa_ray_tracing(ray_tracing_base):
                         for ray in current_rays:
                             if channel.checkDetection(ray.get()) == radiopropa.DETECTED:
                                 detected_rays.append(ray)
-                                result = {}
-                                if n_reflections == 0:
-                                    result['reflection']=0
-                                    result['reflection_case']=1
-                                elif self._ice_model.get_modules()["bottom reflection"].get_times_reflectedoff(ray.get()) <= n_reflections:
-                                    result['reflection']=self._ice_model.get_modules()["bottom reflection"].get_times_reflectedoff(ray.get())
-                                    result['reflection_case']=int(np.ceil(theta/np.deg2rad(90)))
-                                results.append(result)
+                                results.append({'reflection': 0, 'reflection_case': 1})
                             for secondary in ray.secondaries:
                                 next_rays.append(secondary)
                         current_rays = next_rays
@@ -650,7 +663,14 @@ class radiopropa_ray_tracing(ray_tracing_base):
     def find_solutions(self):
         """
         find all solutions between X1 and X2
+
+        If solutions for the current start and end points (and shower axis) already exist,
+        they are kept and not recalculated. Call `reset_solutions` first to force a recalculation.
         """
+        if self._results is not None:
+            self.__logger.debug("solutions for the current geometry already exist, skipping ray tracing")
+            return
+
         results = []
         rays_results = []
 
@@ -1192,8 +1212,9 @@ class radiopropa_ray_tracing(ray_tracing_base):
             r_phi = geometryUtilities.get_fresnel_r_s(zenith_reflection,
                 n_2=self._medium.get_index_of_refraction(np.array([self._X2[0], self._X2[1], +1 * units.cm])),
                 n_1=self._medium.get_index_of_refraction(np.array([self._X2[0], self._X2[1], -1 * units.cm])))
-            efield[efp.reflection_coefficient_theta] = r_theta
-            efield[efp.reflection_coefficient_phi] = r_phi
+            # real below the critical angle, complex above: stored as complex
+            efield[efp.reflection_coefficient_theta] = complex(r_theta)
+            efield[efp.reflection_coefficient_phi] = complex(r_phi)
 
             spec[1] *= r_theta
             spec[2] *= r_phi
@@ -1265,7 +1286,7 @@ class radiopropa_ray_tracing(ray_tracing_base):
         if self._config['propagation']['focusing']:
             focusing = self.get_focusing(i_solution, limit=float(self._config['propagation']['focusing_limit']))
         else:
-            focusing = 1
+            focusing = 1.
         output_dict = {
             'sphere_sizes': self._sphere_sizes,
             'launch_vector': self.get_launch_vector(i_solution),
@@ -1303,6 +1324,13 @@ class radiopropa_ray_tracing(ray_tracing_base):
                 delta_C_cut = 40 * units.degree
             )
         super().set_config(config)
+
+        if self._config['propagation']['radiopropa']['mode'] == 'minimizing':
+            # find_solutions never reached the minimizer: its check for a reflective bottom was always true
+            msg = ("The 'minimizing' mode of the RadioPropa ray tracer is currently not supported. "
+                   "Use the 'iterative' mode (config['propagation']['radiopropa']['mode']).")
+            self.__logger.error(msg)
+            raise NotImplementedError(msg)
 
         self._cut_viewing_angle = self._config['speedup']['delta_C_cut'] * units.radian
         self._max_traj_length = self._config['propagation']['radiopropa']['max_traj_length'] * units.meter

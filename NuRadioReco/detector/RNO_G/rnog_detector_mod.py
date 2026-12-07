@@ -177,7 +177,10 @@ class ModDetector(Detector):
 
         # generate a response object from the component dict
         component_response = Response(
-            **component,
+            component["frequencies"], 
+            [component["mag"], component["phase"]],
+            component["y-axis_units"], name = component["name"],
+            weight = component["weight"], time_delay = component["time_delay"],
             station_id=station_id,
             channel_id=channel_id
         )
@@ -219,7 +222,8 @@ class ModDetector(Detector):
         sampling_rate = self.get_sampling_frequency(station_id, channel_id)
 
         # number of samples a trace would have with a length at least that of the time delay
-        n_samples = int(time_delay * 2.0 * sampling_rate) + 1
+        # also make sure that we have at least three frequency bins to avoid a degenerate frequency axis
+        n_samples = int(time_delay * 2.0 * sampling_rate) + 3
         freqs = fft.freqs(n_samples, sampling_rate)
 
         # pseudo data
@@ -228,9 +232,10 @@ class ModDetector(Detector):
 
         component = {
             'weight': weight,
-            'y_unit': ['mag', 'rad'],
-            'y': [list(mag), list(phase)],
-            'frequency': list(freqs),
+            'y-axis_units': ['mag', 'rad'],
+            'mag': list(mag),
+            'phase': list(phase),
+            'frequencies': list(freqs),
             'name': name,
             'time_delay': time_delay
         }
@@ -271,6 +276,35 @@ class ModDetector(Detector):
         self.modify_station_description(station_id, ["devices", device_id, "device_position", "position"],
                                         list(value))
 
+    def set_ice_model(self, station_id, model):
+        """
+        Attach an ice model to a station.
+
+        The model is stored as the description returned by the ``get_description`` method of the
+        ice model and is reconstructed on demand by `NuRadioReco.detector.RNO_G.rnog_detector.Detector.get_ice_model`.
+
+        Parameters
+        ----------
+        station_id: int
+            The station id
+        model: `NuRadioMC.utilities.medium_base.IceModel`
+            The ice model to be attached. Has to implement the ``get_description`` method.
+
+        Notes
+        -----
+        Ice models exist only for calibrated detector descriptions (shipped as JSON files, produced with
+        `NuRadioReco.detector.RNO_G.rnog_detector.Detector.export`); the database does not provide them.
+
+        On a database-queried detector, attach the model after `update` and before `export`, since
+        re-querying the description drops it.
+
+        See Also
+        --------
+        NuRadioReco.detector.RNO_G.rnog_detector.Detector.get_ice_model
+        """
+        model_spec = model.get_description()
+        self._Detector__buffered_stations[station_id]["ice_model"] = model_spec
+
 if __name__ == "__main__":
 
     det = ModDetector(select_stations=11)
@@ -278,7 +312,7 @@ if __name__ == "__main__":
     import datetime
     det.update(datetime.datetime(2023, 1, 1, 0, 0, 0))
     resp = det.get_signal_chain_response(11, 0)
-    print(resp.get_time_delay(), resp._calculate_time_delay())
+    print(resp.get_time_delay(), resp.calculate_time_delay())
     det.add_manual_time_delay(11, 0, 250)
     resp = det.get_signal_chain_response(11, 0)
-    print(resp.get_time_delay(), resp._calculate_time_delay())
+    print(resp.get_time_delay(), resp.calculate_time_delay())
