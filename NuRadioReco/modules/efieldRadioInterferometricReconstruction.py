@@ -58,13 +58,14 @@ class efieldInterferometricDepthReco:
         self._signal_kind = None
         self._beamforming = "frequency"
         self._passband = (25 * units.MHz, 85 * units.MHz)
+        self._sampling_interval = None
         self._beamformer = None
         self._beamformer_inputs = None
         self._rng = get_rng()
         pass
 
     def begin(self, interpolation=True, signal_kind="power", debug=False, seed=None,
-              beamforming="frequency", passband=(25 * units.MHz, 85 * units.MHz)):
+              beamforming="frequency", passband=(25 * units.MHz, 85 * units.MHz), sampling_interval=None):
         """
         Set module config.
 
@@ -96,6 +97,11 @@ class efieldInterferometricDepthReco:
         passband : tuple of float
             Frequency range used by the "frequency" beamforming. The traces have to be band limited to it
             (Default: 25 - 85 MHz, LOFAR's 30 - 80 MHz band including the filter flanks).
+
+        sampling_interval : float or None
+            Only for "frequency" beamforming: sampling interval of the beamformed traces on which the signal
+            is evaluated, e.g. 1.25 ns to evaluate LOFAR traces sampled at 5 ns as if upsampled to 800 MHz
+            (has to divide the sampling interval of the traces). None: that of the traces (Default).
         """
         if beamforming not in ("frequency", "time"):
             raise ValueError(f"beamforming has to be 'frequency' or 'time', not '{beamforming}'")
@@ -105,6 +111,7 @@ class efieldInterferometricDepthReco:
         self._signal_kind = signal_kind
         self._beamforming = beamforming
         self._passband = passband
+        self._sampling_interval = sampling_interval
         self._beamformer = None
         self._beamformer_inputs = None
 
@@ -121,7 +128,8 @@ class efieldInterferometricDepthReco:
         if self._beamformer_inputs is None or any(a is not b for a, b in zip(inputs, self._beamformer_inputs)):
             delay_function = interferometry.make_delay_function(self._tab, station_positions, axis)
             self._beamformer = interferometry.FrequencyDomainBeamformer(
-                traces, times, delay_function, passband=self._passband)
+                traces, times, delay_function, passband=self._passband,
+                output_sampling_interval=self._sampling_interval)
             self._beamformer_inputs = inputs
         return self._beamformer
 
@@ -1173,8 +1181,9 @@ def window_trace(trace: np.ndarray, time: np.ndarray, n_sampling: int):
     if m > len(trace) - hw:
         m = len(trace) - hw
 
-    trace = trace[m - hw : m + hw]
-    time = time[m - hw : m + hw]
+    # copies: a view would keep the full-length arrays alive until all channels are read
+    trace = trace[m - hw : m + hw].copy()
+    time = time[m - hw : m + hw].copy()
 
     return trace, time
 
@@ -1503,8 +1512,9 @@ def window_trace(trace: np.ndarray, time: np.ndarray, n_sampling: int):
     if m > len(trace) - hw:
         m = len(trace) - hw
 
-    trace = trace[m - hw : m + hw]
-    time = time[m - hw : m + hw]
+    # copies: a view would keep the full-length arrays alive until all channels are read
+    trace = trace[m - hw : m + hw].copy()
+    time = time[m - hw : m + hw].copy()
 
     return trace, time
 

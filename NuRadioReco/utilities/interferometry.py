@@ -531,9 +531,16 @@ class FrequencyDomainBeamformer:
     chunk_size : int
         Number of target positions processed at once; limits the memory use to about
         ``chunk_size * n * (number of frequency bins) * 16`` bytes (Default: 32)
+
+    output_sampling_interval : float or None
+        Sampling interval of the summed traces, on which the envelope peak and the signal window
+        are evaluated. Has to divide the sampling interval of the input traces. Band-limited
+        input sampled coarsely (e.g. LOFAR at 5 ns) can be beamformed as if it had been upsampled
+        (e.g. to 1.25 ns) without upsampling the traces. None: the input sampling interval (Default).
     """
 
-    def __init__(self, traces, times, delay_function, passband=(25 * units.MHz, 85 * units.MHz), chunk_size=32):
+    def __init__(self, traces, times, delay_function, passband=(25 * units.MHz, 85 * units.MHz), chunk_size=32,
+                 output_sampling_interval=None):
         traces = np.asarray(traces)
         if traces.ndim != 2 or np.shape(times) != traces.shape or traces.shape[1] < 2:
             raise ValueError("Expected traces and times of the same shape (n, m)")
@@ -546,10 +553,18 @@ class FrequencyDomainBeamformer:
         self._passband = passband
         self._chunk_size = chunk_size
         self._spectra = {}
+        if output_sampling_interval is None:
+            self._upsampling = 1
+        else:
+            self._upsampling = int(round(self._dt / output_sampling_interval))
+            if self._upsampling < 1 or abs(self._upsampling * output_sampling_interval - self._dt) > 1e-6 * self._dt:
+                raise ValueError(f"output_sampling_interval ({output_sampling_interval / units.ns} ns) has to divide "
+                                 f"the sampling interval of the traces ({self._dt / units.ns} ns)")
 
     @property
     def sampling_interval(self):
-        return self._dt
+        """ Sampling interval of the summed traces """
+        return self._dt / self._upsampling
 
     def _get_spectra(self, length):
         """ Spectra of the traces zero-padded to ``length``, restricted to the passband (cached). """
@@ -570,7 +585,7 @@ class FrequencyDomainBeamformer:
         Returns the analytic signal of the beamformed (summed) trace for every target.
 
         The real part is the summed trace (band limited to the passband). Sample k of target g
-        corresponds to the time ``t0[g] + k * dt``.
+        corresponds to the time ``t0[g] + k * dt``, with ``dt`` = :attr:`sampling_interval`.
 
         Parameters
         ----------
@@ -594,7 +609,8 @@ class FrequencyDomainBeamformer:
         length = factor * self._n_samples
         freqs, selection, spec_re, spec_im = self._get_spectra(length)
 
-        analytic = np.empty((len(targets), length), dtype=complex)
+        output_length = length * self._upsampling
+        analytic = np.empty((len(targets), output_length), dtype=complex)
         for start in range(0, len(targets), self._chunk_size):
             chunk = offsets[start:start + self._chunk_size]
             phase = (2 * np.pi * chunk[..., None] * freqs[None, None, :]).astype(np.float32)
@@ -602,8 +618,10 @@ class FrequencyDomainBeamformer:
             # spectrum * exp(-i phase): delays trace i by its offset
             beam_re = np.einsum("gnf,nf->gf", cos, spec_re) + np.einsum("gnf,nf->gf", sin, spec_im)
             beam_im = np.einsum("gnf,nf->gf", cos, spec_im) - np.einsum("gnf,nf->gf", sin, spec_re)
-            full = np.zeros((len(chunk), length), dtype=complex)
-            full[:, selection] = 2 * (beam_re + 1j * beam_im)  # one-sided spectrum -> analytic signal
+            # one-sided spectrum -> analytic signal; a longer ifft gives the finer output sampling,
+            # the factor self._upsampling keeps the amplitude of the input sampling
+            full = np.zeros((len(chunk), output_length), dtype=complex)
+            full[:, selection] = 2 * self._upsampling * (beam_re + 1j * beam_im)
             analytic[start:start + self._chunk_size] = np.fft.ifft(full, axis=1)
 
         return analytic, t0
@@ -643,9 +661,10 @@ class FrequencyDomainBeamformer:
         if kind == "amplitude":
             signals = envelope[rows, peaks]
         else:
-            half_width = int(window_width / 2 // self._dt)
+            dt = self.sampling_interval
+            half_width = int(window_width / 2 // dt)
             window = (peaks[:, None] + np.arange(-half_width, half_width)[None, :]) % analytic.shape[1]
-            scale = conversion_factor_integrated_signal * self._dt
+            scale = conversion_factor_integrated_signal * dt
             if kind == "power":
                 signals = np.sum((analytic.real[rows[:, None], window] * scale) ** 2, axis=1)
             else:

@@ -94,6 +94,22 @@ def test_beamformer_matches_time_domain():
     assert np.argmax(beamformer.get_signals(points)) == len(points) // 2
 
 
+def test_output_sampling_interval():
+    """ 5 ns traces evaluated on a 1.25 ns grid give the signals of the same traces sampled at 1.25 ns. """
+    rng, positions, atmosphere, tab, axis = _setup()
+    source, points = _plane_points(atmosphere, axis, 700)
+    traces, times = _point_source_traces(rng, positions, tab, source, n_samples=2048, dt=1.25 * units.ns)
+    delays = interferometry.make_delay_function(tab, positions, axis)
+
+    fine = interferometry.FrequencyDomainBeamformer(traces, times, delays)
+    coarse = interferometry.FrequencyDomainBeamformer(
+        traces[:, ::4], times[:, ::4], delays, output_sampling_interval=1.25 * units.ns)
+    assert np.isclose(coarse.sampling_interval, 1.25 * units.ns)
+    for kind in ("power", "amplitude", "hilbert_sum"):
+        a, b = fine.get_signals(points, kind=kind), coarse.get_signals(points, kind=kind)
+        assert np.allclose(a, b, rtol=1e-3, atol=0), f"{kind}: max rel. diff {np.max(np.abs(b / a - 1)):.2e}"
+
+
 def test_sampling_checks():
     rng, positions, atmosphere, tab, axis = _setup(n_antennas=8)
     delays = interferometry.make_delay_function(tab, positions, axis, check=False)
@@ -122,5 +138,6 @@ def test_sampling_checks():
 if __name__ == "__main__":
     test_delay_function()
     test_beamformer_matches_time_domain()
+    test_output_sampling_interval()
     test_sampling_checks()
     print("All interferometry tests passed")
