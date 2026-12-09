@@ -5,6 +5,11 @@ please update the categories "new features" and "bugfixes" before a pull request
 
 version 3.2.0-dev
 new features:
+- efieldRadioInterferometricReconstruction: beamforming in the frequency domain for all positions of a plane / profile
+  at once (`begin(beamforming="frequency")`, the default; "time" keeps the previous implementation), with delays from
+  a refractivity table (`interferometry.make_delay_function`, checked against `get_time_shifts_rit`) and
+  `interferometry.FrequencyDomainBeamformer`. About 50x faster for the axis reconstruction of LOFAR events, same results.
+  The random offset of the initial core now also comes from the module's seeded generator.
 - Added a `--create_reference` option to the SingleEvents reference tests (`test_build.sh`, `validate_MB.sh`, `validate_ARZ.sh`
   in NuRadioMC/test/SingleEvents) that overwrites their reference files with the new simulation output, for use after an
   intended physics change.

@@ -381,3 +381,276 @@ def get_intersection_between_line_and_plane(plane_normal, plane_anchor, line_dir
     psi = w + si * line_direction + plane_anchor
 
     return psi
+
+
+def make_delay_function(tab, positions, axis, max_height=100 * units.km, n_heights=4000,
+                        check=True, tolerance=0.01 * units.ns):
+    """
+    Returns a vectorised version of :func:`get_time_shifts_rit` for a compact array.
+
+    The effective refractivity between a target and the array is tabulated once, against the
+    height of the target, along ``axis`` from the array centre. For a compact, nearly flat array
+    (e.g. the LOFAR core) the effective refractivity differs between antennas by ~1e-8, which is
+    far below the precision needed here. This is checked against :func:`get_time_shifts_rit`
+    when ``check`` is True.
+
+    Parameters
+    ----------
+    tab : radiotools.atmosphere.refractivity.RefractivityTable
+        Tabulated table of the avg. refractive index between two points (flat or curved)
+
+    positions : np.array(n, 3)
+        Observer positions
+
+    axis : np.array(3,)
+        Direction (pointing upwards) along which the table is filled, usually the shower axis
+
+    max_height : float
+        Height above the array centre up to which the table is filled (Default: 100 km)
+
+    n_heights : int
+        Number of table entries, logarithmically spaced in height (Default: 4000)
+
+    check : bool
+        If True, compare with :func:`get_time_shifts_rit` at a few points around ``axis``
+        and raise a ``ValueError`` if a delay differs by more than ``tolerance`` (Default: True)
+
+    tolerance : float
+        Largest allowed delay difference in the check (Default: 0.01 ns)
+
+    Returns
+    -------
+    delays : callable
+        ``delays(targets)`` with ``targets`` of shape (m, 3) or (3,) returns the delays of
+        shape (m, n) (in ns, like :func:`get_time_shifts_rit`)
+    """
+    from scipy.interpolate import CubicSpline
+
+    positions = np.asarray(positions, dtype=float)
+    axis = np.asarray(axis, dtype=float)
+    axis = axis / np.linalg.norm(axis)
+    if axis[2] < 0.1:
+        raise ValueError("The axis has to point upwards (zenith < ~84 deg) to tabulate the refractivity")
+
+    ref = positions.mean(axis=0)
+    heights = np.geomspace(1 * units.m, max_height, n_heights)  # above the array centre
+    table_points = ref[None, :] + axis[None, :] * (heights / axis[2])[:, None]
+    neff = np.array([tab.get_refractivity_between_two_points_tabulated(p, ref) for p in table_points])
+    spline = CubicSpline(np.log(heights), neff)
+
+    def delays(targets):
+        targets = np.atleast_2d(np.asarray(targets, dtype=float))
+        dheight = targets[:, 2] - ref[2]
+        inside = (dheight >= heights[0]) & (dheight <= heights[-1])
+        effective_refractivity = np.zeros(len(targets))
+        effective_refractivity[inside] = spline(np.log(dheight[inside]))
+        distances = np.linalg.norm(targets[:, None, :] - positions[None, :, :], axis=-1)
+        tshifts = distances * (1 + effective_refractivity[:, None]) / constants.c * units.s
+        for idx in np.flatnonzero(~inside):  # outside of the table: exact calculation
+            tshifts[idx] = get_time_shifts_rit(targets[idx], positions, tab)
+        return tshifts
+
+    if check:
+        # points along the axis and 300 m off it (perpendicular, horizontal and "vertical")
+        perp1 = np.cross(axis, [0, 0, 1])
+        if np.linalg.norm(perp1) < 1e-6:
+            perp1 = np.array([1.0, 0, 0])
+        perp1 /= np.linalg.norm(perp1)
+        perp2 = np.cross(axis, perp1)
+        check_points = np.array([
+            ref + axis * (h / axis[2]) + offset
+            for h in [0.5 * units.km, 2 * units.km, 5 * units.km, 10 * units.km, 20 * units.km]
+            for offset in [np.zeros(3), 300 * units.m * perp1, 300 * units.m * perp2]
+        ])
+        exact = np.array([get_time_shifts_rit(p, positions, tab) for p in check_points])
+        deviation = np.amax(np.abs(delays(check_points) - exact))
+        if deviation > tolerance:
+            raise ValueError(
+                f"Tabulated delays deviate by up to {deviation / units.ps:.2f} ps from the exact calculation "
+                f"(tolerance {tolerance / units.ps:.2f} ps). Is the array too extended for this approximation?")
+
+    return delays
+
+
+def _check_uniform_sampling(traces, times, rtol=1e-3):
+    """
+    Checks that all traces share one sampling interval and that each time axis is uniform.
+
+    Trailing zero padding (as done by ``get_station_data`` for shorter traces) is allowed.
+    Returns the sampling interval and the start time of each trace.
+    """
+    float32_times = times.dtype == np.float32
+    times = np.asarray(times, dtype=float)
+    n = times.shape[1]
+    dts = times[:, 1] - times[:, 0]
+    dt = np.median(dts)
+    tol = rtol * dt
+    if float32_times:  # rounding of large float32 time stamps
+        tol = max(tol, 4 * float(np.spacing(np.float32(np.amax(np.abs(times))))))
+    if dt <= 0 or np.any(np.abs(dts - dt) > tol):
+        raise ValueError("All traces need the same positive sampling interval for frequency-domain beamforming")
+
+    expected = times[:, :1] + np.arange(n)[None, :] * dt
+    bad = np.abs(times - expected) > tol
+    for row in np.flatnonzero(bad.any(axis=1)):
+        first = np.argmax(bad[row])
+        if not (np.all(times[row, first:] == 0) and np.all(traces[row, first:] == 0)):
+            raise ValueError(f"Time axis of trace {row} is not uniformly sampled (deviation from "
+                             f"t0 + k * dt larger than {tol / units.ps:.2f} ps)")
+    return dt, times[:, 0]
+
+
+class FrequencyDomainBeamformer:
+    """
+    Beamforming of many target positions at once in the frequency domain.
+
+    The spectra of the (zero-padded) traces are calculated once. For every target position the
+    traces are shifted by multiplying their spectra with a phase factor, and summed. Only the
+    frequency bins within ``passband`` are used, so the traces have to be band limited to it
+    (as they are after a bandpass filter). The result matches
+    :func:`interfere_traces_rit` + :func:`get_signal`, but does not depend on the sampling rate of
+    the traces and evaluates a whole grid in one go.
+
+    Parameters
+    ----------
+    traces : np.array(n, m)
+        Waveforms of n observers with m samples
+
+    times : np.array(n, m)
+        Time stamps of the waveforms. All traces need the same, uniform sampling interval;
+        their start times may differ.
+
+    delay_function : callable
+        Returns the propagation delays, shape (number of targets, n), for an array of target
+        positions of shape (number of targets, 3), e.g. from :func:`make_delay_function`.
+
+    passband : tuple of float
+        Frequency range used for the beamforming (Default: 25 - 85 MHz, i.e. LOFAR's
+        30 - 80 MHz band including the flanks of the bandpass filter)
+
+    chunk_size : int
+        Number of target positions processed at once; limits the memory use to about
+        ``chunk_size * n * (number of frequency bins) * 16`` bytes (Default: 32)
+    """
+
+    def __init__(self, traces, times, delay_function, passband=(25 * units.MHz, 85 * units.MHz), chunk_size=32):
+        traces = np.asarray(traces)
+        if traces.ndim != 2 or np.shape(times) != traces.shape or traces.shape[1] < 2:
+            raise ValueError("Expected traces and times of the same shape (n, m)")
+        if not (np.all(np.isfinite(traces)) and np.all(np.isfinite(times))):
+            raise ValueError("Traces and times have to be finite")
+        self._dt, self._starts = _check_uniform_sampling(traces, np.asarray(times))
+        self._traces = np.asarray(traces, dtype=float)
+        self._n_samples = traces.shape[1]
+        self._delay_function = delay_function
+        self._passband = passband
+        self._chunk_size = chunk_size
+        self._spectra = {}
+
+    @property
+    def sampling_interval(self):
+        return self._dt
+
+    def _get_spectra(self, length):
+        """ Spectra of the traces zero-padded to ``length``, restricted to the passband (cached). """
+        if length not in self._spectra:
+            # internal round trip rfft -> (shift) -> ifft: the normalisation cancels
+            freqs = np.fft.rfftfreq(length, self._dt)
+            selection = np.flatnonzero((freqs >= self._passband[0]) & (freqs <= self._passband[1]))
+            if len(selection) == 0:
+                raise ValueError("No frequency bins within the passband")
+            spectra = np.fft.rfft(self._traces, length, axis=1)[:, selection]
+            self._spectra[length] = (
+                freqs[selection], selection,
+                spectra.real.astype(np.float32), spectra.imag.astype(np.float32))
+        return self._spectra[length]
+
+    def analytic_sum_traces(self, targets):
+        """
+        Returns the analytic signal of the beamformed (summed) trace for every target.
+
+        The real part is the summed trace (band limited to the passband). Sample k of target g
+        corresponds to the time ``t0[g] + k * dt``.
+
+        Parameters
+        ----------
+        targets : np.array(g, 3)
+            Target positions
+
+        Returns
+        -------
+        analytic : np.array(g, length), complex
+        t0 : np.array(g,)
+            Time of the first sample for every target
+        """
+        targets = np.atleast_2d(targets)
+        offsets = self._starts[None, :] - self._delay_function(targets)  # (g, n) shifted start times
+        t0 = offsets.min(axis=1)
+        offsets = offsets - t0[:, None]
+
+        # zero pad: the shifted traces must not wrap around (at least a factor 2)
+        record = self._n_samples * self._dt
+        factor = int(np.ceil((record + offsets.max()) / record)) + 1
+        length = factor * self._n_samples
+        freqs, selection, spec_re, spec_im = self._get_spectra(length)
+
+        analytic = np.empty((len(targets), length), dtype=complex)
+        for start in range(0, len(targets), self._chunk_size):
+            chunk = offsets[start:start + self._chunk_size]
+            phase = (2 * np.pi * chunk[..., None] * freqs[None, None, :]).astype(np.float32)
+            cos, sin = np.cos(phase), np.sin(phase)
+            # spectrum * exp(-i phase): delays trace i by its offset
+            beam_re = np.einsum("gnf,nf->gf", cos, spec_re) + np.einsum("gnf,nf->gf", sin, spec_im)
+            beam_im = np.einsum("gnf,nf->gf", cos, spec_im) - np.einsum("gnf,nf->gf", sin, spec_re)
+            full = np.zeros((len(chunk), length), dtype=complex)
+            full[:, selection] = 2 * (beam_re + 1j * beam_im)  # one-sided spectrum -> analytic signal
+            analytic[start:start + self._chunk_size] = np.fft.ifft(full, axis=1)
+
+        return analytic, t0
+
+    def get_signals(self, targets, kind="power", window_width=100 * units.ns, return_sum_traces=False):
+        """
+        Returns the signal of the beamformed trace for every target, as :func:`get_signal` does.
+
+        Parameters
+        ----------
+        targets : np.array(g, 3)
+            Target positions
+
+        kind : str
+            "amplitude", "power" or "hilbert_sum" (see :func:`get_signal`)
+
+        window_width : float
+            Time window around the peak of the envelope used for "power" and "hilbert_sum"
+
+        return_sum_traces : bool
+            If True, also return the summed traces, np.array(g, length) (Default: False)
+
+        Returns
+        -------
+        signals : np.array(g,)
+        sum_traces : np.array(g, length)
+            Only if ``return_sum_traces`` is True
+        """
+        if kind not in ("amplitude", "power", "hilbert_sum"):
+            raise ValueError(f"get_signals(), kind = '{kind}' not supported")
+
+        analytic, _ = self.analytic_sum_traces(targets)
+        envelope = np.abs(analytic)
+        peaks = np.argmax(envelope, axis=1)
+        rows = np.arange(len(analytic))
+
+        if kind == "amplitude":
+            signals = envelope[rows, peaks]
+        else:
+            half_width = int(window_width / 2 // self._dt)
+            window = (peaks[:, None] + np.arange(-half_width, half_width)[None, :]) % analytic.shape[1]
+            scale = conversion_factor_integrated_signal * self._dt
+            if kind == "power":
+                signals = np.sum((analytic.real[rows[:, None], window] * scale) ** 2, axis=1)
+            else:
+                signals = np.sum(envelope[rows[:, None], window] * scale, axis=1)
+
+        if return_sum_traces:
+            return signals, analytic.real
+        return signals

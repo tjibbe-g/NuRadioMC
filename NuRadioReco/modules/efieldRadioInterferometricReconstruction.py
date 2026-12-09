@@ -56,10 +56,15 @@ class efieldInterferometricDepthReco:
         self._tab = None
         self._interpolation = None
         self._signal_kind = None
+        self._beamforming = "frequency"
+        self._passband = (25 * units.MHz, 85 * units.MHz)
+        self._beamformer = None
+        self._beamformer_inputs = None
         self._rng = get_rng()
         pass
 
-    def begin(self, interpolation=True, signal_kind="power", debug=False, seed=None):
+    def begin(self, interpolation=True, signal_kind="power", debug=False, seed=None,
+              beamforming="frequency", passband=(25 * units.MHz, 85 * units.MHz)):
         """
         Set module config.
 
@@ -79,16 +84,46 @@ class efieldInterferometricDepthReco:
 
         seed : int or None
             Seed for the random generator used by `efieldInterferometricAxisReco` for the search grid and the smearing
-            of the MC axis (see `NuRadioReco.utilities.coding_helper.get_rng`, Default: None).
+            of the MC axis and core (see `NuRadioReco.utilities.coding_helper.get_rng`, Default: None).
+
+        beamforming : str
+            "frequency" (default): beamform all positions of a grid/profile at once in the frequency domain
+            (:class:`NuRadioReco.utilities.interferometry.FrequencyDomainBeamformer`) with tabulated delays
+            (:func:`NuRadioReco.utilities.interferometry.make_delay_function`).
+            "time": the previous implementation, one position at a time
+            (:func:`NuRadioReco.utilities.interferometry.interfere_traces_rit`).
+
+        passband : tuple of float
+            Frequency range used by the "frequency" beamforming. The traces have to be band limited to it
+            (Default: 25 - 85 MHz, LOFAR's 30 - 80 MHz band including the filter flanks).
         """
+        if beamforming not in ("frequency", "time"):
+            raise ValueError(f"beamforming has to be 'frequency' or 'time', not '{beamforming}'")
         self._debug = debug
         self._rng = get_rng(seed)
         self._interpolation = interpolation
         self._signal_kind = signal_kind
+        self._beamforming = beamforming
+        self._passband = passband
+        self._beamformer = None
+        self._beamformer_inputs = None
 
         self._data = defaultdict(list)
         self._long_profile_plot = None
         pass
+
+    def _get_beamformer(self, traces, times, station_positions, axis):
+        """
+        Returns the frequency-domain beamformer for these traces, built at the first call and
+        reused as long as the same trace, time and position arrays are passed.
+        """
+        inputs = (traces, times, station_positions)
+        if self._beamformer_inputs is None or any(a is not b for a, b in zip(inputs, self._beamformer_inputs)):
+            delay_function = interferometry.make_delay_function(self._tab, station_positions, axis)
+            self._beamformer = interferometry.FrequencyDomainBeamformer(
+                traces, times, delay_function, passband=self._passband)
+            self._beamformer_inputs = inputs
+        return self._beamformer
 
     def sample_longitudinal_profile(
         self,
@@ -149,6 +184,36 @@ class efieldInterferometricDepthReco:
             depths_or_distances = distances
 
         fig, ax = plt.subplots()
+
+        if self._beamforming == "frequency":
+            points, valid = [], []
+            for idx, dod in enumerate(depths_or_distances):
+                if depths is not None:
+                    try:
+                        # here z coordinate of core has to be the altitude of the observation_level
+                        dist = self._at.get_distance_xmax_geometric(
+                            zenith, dod, observation_level=core[-1]
+                        )
+                    except ValueError:
+                        continue
+                else:
+                    dist = dod
+                if dist < 0:
+                    continue
+                points.append(shower_axis * dist + core)
+                valid.append(idx)
+
+            if len(points):
+                beamformer = self._get_beamformer(traces, times, station_positions, shower_axis)
+                valid_signals, sum_traces = beamformer.get_signals(
+                    np.array(points), kind=self._signal_kind, return_sum_traces=True)
+                signals[valid] = valid_signals
+                for idx, sum_trace in zip(valid, sum_traces):
+                    ax.plot(sum_trace, label=f"{depths_or_distances[idx]}")
+                    self.sum_traces.append(sum_trace)
+
+            fig.suptitle("Sum_trace at different depths")
+            return signals, fig
 
         for idx, dod in enumerate(depths_or_distances):
             if depths is not None:
@@ -557,6 +622,17 @@ class efieldInterferometricAxisReco(efieldInterferometricDepthReco):
         signals = np.zeros((len(xs), len(ys)))
         tstep = times[0, 1] - times[0, 0]
 
+        if self._beamforming == "frequency":
+            points = np.array([
+                p_axis + cs.transform_from_vxB_vxvxB(np.array([x, y, 0]))
+                for x in xs for y in ys
+            ])
+            axis = p_axis - np.mean(station_positions, axis=0)
+            beamformer = self._get_beamformer(traces, times, station_positions, axis / np.linalg.norm(axis))
+            signals = beamformer.get_signals(points, kind=self._signal_kind).reshape(len(xs), len(ys))
+            idx = np.argmax(signals)
+            return idx, signals
+
         for xdx, x in enumerate(xs):
             for ydx, y in enumerate(ys):
                 p = p_axis + cs.transform_from_vxB_vxvxB(np.array([x, y, 0]))
@@ -828,7 +904,7 @@ class efieldInterferometricAxisReco(efieldInterferometricDepthReco):
             # core_inital = cs.transform_from_vxB_vxvxB_2D(
             #     np.array([self._rng.normal(0, 100), self._rng.normal(0, 100), 0]), core
             # )
-            core_inital = np.array([core[0] + np.random.normal(0, 10), core[1] + np.random.normal(0, 25), core[2]])
+            core_inital = np.array([core[0] + self._rng.normal(0, 10), core[1] + self._rng.normal(0, 25), core[2]])
 
         deg_resolution = np.deg2rad(0.005)
         init_found_points = []
