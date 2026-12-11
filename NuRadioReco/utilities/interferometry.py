@@ -118,6 +118,76 @@ def interfere_traces_rit(target_pos, positions, traces, times, tab, interpolatio
         return interfere_traces_fourier(traces, times_new)
 
 
+def shift_traces_rit(target_pos, positions, traces, times, tab, interpolation_method="fourier"):
+    """
+    Returns the single time-shifted waveforms whose sum is :func:`interfere_traces_rit` with the same
+    arguments (same delays, same output grid, same interpolation).
+
+    Parameters
+    ----------
+    target_pos, positions, traces, times, tab, interpolation_method
+        As for :func:`interfere_traces_rit`
+
+    Returns
+    -------
+    shifted_traces : np.array(n, number of samples of the summed trace)
+    """
+    tshifts = get_time_shifts_rit(target_pos, positions, tab)
+    times_new = times - tshifts[:, None]
+    if interpolation_method == "linear":
+        return shift_traces_interpolation(traces, times_new)
+    if interpolation_method == "fourier":
+        return shift_traces_fourier(traces, times_new)
+    raise ValueError(f"interpolation_method '{interpolation_method}' not supported")
+
+
+def get_coherence_fraction(shifted_traces, tstep, window_width=100 * units.ns):
+    """
+    Coherence fraction of a beam formed in the time domain, evaluated as :func:`get_signal` evaluates
+    the beam::
+
+        CF = max_t |H(S)(t)| / sum_i max_{t in W} |H(s_i)(t)|,   S = sum_i s_i
+
+    s_i are the single shifted traces (e.g. from :func:`shift_traces_rit`), so S is the summed trace of
+    :func:`interfere_traces_rit`. H is the analytic signal (``scipy.signal.hilbert``, as in
+    :func:`get_signal`), |H| the Hilbert envelope; the numerator is the "amplitude" signal of S. W is the
+    window of width ``window_width`` around the peak of |H(S)|, cyclic over the trace as in
+    :func:`get_signal` (the whole trace if it is shorter than the window).
+
+    0 <= CF <= 1 (H is linear). CF = 1 if all shifted traces peak at the same sample with the same
+    phase, for any amplitudes. Counterpart of
+    :meth:`FrequencyDomainBeamformer.get_coherence_fractions`, which uses the passband-limited signals.
+
+    Parameters
+    ----------
+    shifted_traces : np.array(n, m)
+        Time-shifted traces on the common grid of the summed trace
+
+    tstep : float
+        Sampling interval
+
+    window_width : float
+        Time window around the peak of the envelope of the summed trace (Default: 100 ns)
+
+    Returns
+    -------
+    coherence_fraction : float
+        NaN if all traces are zero
+    """
+    shifted_traces = np.asarray(shifted_traces, dtype=float)
+    length = shifted_traces.shape[1]
+    envelope = np.abs(signal.hilbert(shifted_traces.sum(axis=0)))
+    peak = np.argmax(envelope)
+    half_width = int(window_width / 2 // tstep)
+    if 2 * half_width >= length:
+        window = np.arange(length)
+    else:
+        window = (peak + np.arange(-half_width, half_width)) % length
+    single = np.abs(signal.hilbert(shifted_traces, axis=1))[:, window]
+    denominator = single.max(axis=1).sum()
+    return envelope[peak] / denominator if denominator > 0 else np.nan
+
+
 def interfere_traces_fourier(traces, times):
     """Sum real traces on a common grid using fractional Fourier phase shifts.
 
@@ -135,6 +205,22 @@ def interfere_traces_fourier(traces, times):
         shifted timestamp, with a matching guard at the end. Padding reduces
         periodic FFT boundary effects; fractional interpolation has sinc tails.
     """
+    traces, dt, integers, fractions, guard, n, frequencies = _fourier_shift_grid(traces, times)
+    spectrum = np.zeros(len(frequencies), dtype=complex)
+    for trace, integer, fraction in zip(traces, integers, fractions):
+        padded = np.zeros(n)
+        padded[guard + integer:guard + integer + len(trace)] = trace
+        # Positive start offset delays the trace on the output grid.
+        spectrum += np.fft.rfft(padded) * np.exp(-2j * np.pi * frequencies * fraction * dt)
+    return np.fft.irfft(spectrum, n=n)
+
+
+def _fourier_shift_grid(traces, times):
+    """
+    Checks the input of the Fourier shifting and returns the common output grid, shared by
+    :func:`interfere_traces_fourier` and :func:`shift_traces_fourier`:
+    (traces, dt, integer and fractional start offsets in samples, guard, number of samples, rfft frequencies).
+    """
     traces, times = np.asarray(traces), np.asarray(times)
     if (traces.ndim != 2 or traces.shape != times.shape or
             traces.shape[0] == 0 or traces.shape[1] < 2 or
@@ -150,13 +236,31 @@ def interfere_traces_fourier(traces, times):
     guard = traces.shape[1]
     n = int(np.ceil(starts.max())) + traces.shape[1] + 2 * guard
     frequencies = np.fft.rfftfreq(n, dt)
-    spectrum = np.zeros(len(frequencies), dtype=complex)
-    for trace, integer, fraction in zip(traces, integers, fractions):
+    return traces, dt, integers, fractions, guard, n, frequencies
+
+
+def shift_traces_fourier(traces, times):
+    """
+    Returns the single time-shifted traces whose sum is :func:`interfere_traces_fourier`
+    (same output grid, same fractional Fourier shifts).
+
+    Parameters
+    ----------
+    traces, times : array(n, m)
+        As for :func:`interfere_traces_fourier`
+
+    Returns
+    -------
+    shifted_traces : array(n, number of samples of the summed trace)
+    """
+    traces, dt, integers, fractions, guard, n, frequencies = _fourier_shift_grid(traces, times)
+    shifted_traces = np.empty((len(traces), n))
+    for idx, (trace, integer, fraction) in enumerate(zip(traces, integers, fractions)):
         padded = np.zeros(n)
         padded[guard + integer:guard + integer + len(trace)] = trace
-        # Positive start offset delays the trace on the output grid.
-        spectrum += np.fft.rfft(padded) * np.exp(-2j * np.pi * frequencies * fraction * dt)
-    return np.fft.irfft(spectrum, n=n)
+        shifted_traces[idx] = np.fft.irfft(
+            np.fft.rfft(padded) * np.exp(-2j * np.pi * frequencies * fraction * dt), n=n)
+    return shifted_traces
 
 
 def interfere_traces_plane(positions, traces, times, zenith, azimuth, n0=1.000292):
@@ -220,6 +324,28 @@ def interfere_traces_interpolation(traces, times):
     sum_trace = loop_refactor(traces, times, tstep, time_sum, sum_trace)
 
     return sum_trace
+
+def shift_traces_interpolation(traces, times):
+    """
+    Returns the single time-shifted traces whose sum is :func:`interfere_traces_interpolation`
+    (same output grid, same linear interpolation via :func:`loop_refactor`).
+
+    Parameters
+    ----------
+    traces, times : np.array(n, m)
+        As for :func:`interfere_traces_interpolation`
+
+    Returns
+    -------
+    shifted_traces : np.array(n, number of samples of the summed trace)
+    """
+    tstep = times[0, 1] - times[0, 0]
+    time_sum = np.arange(np.amin(times), np.amax(times) + tstep, tstep)
+    shifted_traces = np.zeros((len(traces), len(time_sum)))
+    for idx in range(len(traces)):
+        loop_refactor(traces[idx:idx + 1], times[idx:idx + 1], tstep, time_sum, shifted_traces[idx])
+    return shifted_traces
+
 
 @njit(parallel=True)
 def loop_refactor(traces: np.ndarray, times: np.ndarray, tstep: float, time_sum: np.ndarray, sum_trace: np.ndarray) -> np.ndarray:
@@ -598,6 +724,14 @@ class FrequencyDomainBeamformer:
         t0 : np.array(g,)
             Time of the first sample for every target
         """
+        analytic, t0, _, _ = self._analytic_sum_traces(targets)
+        return analytic, t0
+
+    def _analytic_sum_traces(self, targets):
+        """
+        As :meth:`analytic_sum_traces`, and also returns the (g, n) start times of the shifted
+        traces relative to ``t0`` and the zero-padded length (in input samples) used.
+        """
         targets = np.atleast_2d(targets)
         offsets = self._starts[None, :] - self._delay_function(targets)  # (g, n) shifted start times
         t0 = offsets.min(axis=1)
@@ -624,9 +758,92 @@ class FrequencyDomainBeamformer:
             full[:, selection] = 2 * self._upsampling * (beam_re + 1j * beam_im)
             analytic[start:start + self._chunk_size] = np.fft.ifft(full, axis=1)
 
-        return analytic, t0
+        return analytic, t0, offsets, length
 
-    def get_signals(self, targets, kind="power", window_width=100 * units.ns, return_sum_traces=False):
+    def _window_analytic_traces(self, offsets, length, windows):
+        """
+        Analytic signals of the single shifted traces at the output samples ``windows``.
+
+        Parameters
+        ----------
+        offsets : np.array(g, n)
+            Start times of the shifted traces relative to the first sample of the summed traces
+            (as used by :meth:`_analytic_sum_traces`)
+        length : int
+            Zero-padded length (in input samples) used by :meth:`_analytic_sum_traces`
+        windows : np.array(g, w), int
+            Sample indices on the output grid (``length * upsampling`` samples)
+
+        Returns
+        -------
+        np.array(g, n, w), complex
+            Value of trace i, shifted for target g, at sample windows[g, k]. Computed with the same
+            phase factors as :meth:`_analytic_sum_traces`, so the sum over i is the summed trace.
+        """
+        freqs, selection, spec_re, spec_im = self._get_spectra(length)
+        output_length = length * self._upsampling
+        spectra = (spec_re + 1j * spec_im).astype(np.complex64)  # (n, f)
+        result = np.empty(offsets.shape + (windows.shape[1],), dtype=complex)
+        for start in range(0, len(offsets), self._chunk_size):
+            chunk = offsets[start:start + self._chunk_size]
+            phase = (2 * np.pi * chunk[..., None] * freqs[None, None, :]).astype(np.float32)
+            shifted = spectra[None] * np.exp(-1j * phase)  # (g, n, f): delays trace i by its offset
+            # inverse DFT evaluated only at the window samples (integer arithmetic keeps the phase small)
+            index = (selection[None, :, None] * windows[start:start + self._chunk_size, None, :]) % output_length
+            kernel = np.exp(2j * np.pi * index / output_length)  # (g, f, w)
+            # batched matrix product (BLAS); np.einsum would not use BLAS here
+            result[start:start + self._chunk_size] = (
+                2 * self._upsampling / output_length * np.matmul(shifted.astype(complex), kernel))
+        return result
+
+    def _coherence_fractions(self, analytic, offsets, length, peaks, half_width):
+        """ Coherence fractions for the summed analytic traces (see :meth:`get_coherence_fractions`). """
+        rows = np.arange(len(analytic))
+        windows = (peaks[:, None] + np.arange(-half_width, half_width)[None, :]) % analytic.shape[1]
+        single = np.abs(self._window_analytic_traces(offsets, length, windows))  # (g, n, w)
+        denominator = single.max(axis=2).sum(axis=1)
+        numerator = np.abs(analytic[rows, peaks])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.where(denominator > 0, numerator / denominator, np.nan)
+
+    def get_coherence_fractions(self, targets, window_width=100 * units.ns):
+        """
+        Returns the coherence fraction of the beamformed trace for every target::
+
+            CF = max_t |A(t)| / sum_i max_{t in W} |a_i(t)|
+
+        A is the analytic signal of the summed (beamformed) voltage trace, a_i that of trace i shifted
+        for the target, both band limited to the passband and on the output grid; |.| is the Hilbert
+        envelope. The numerator is the "amplitude" signal of :meth:`get_signals`. W is the window of
+        width ``window_width`` around its peak (the window of the "power" signal). The maxima of the
+        single traces are taken within W, not in the whole trace, so that the result does not depend on
+        the trace length through the noise peaks of weak channels.
+
+        0 <= CF <= 1. CF = 1 if all shifted traces peak at the same sample with the same phase, for any
+        amplitudes. Timing errors, differences in pulse shape and noise (in particular channels without
+        signal) lower it. Uncorrelated noise alone gives about 1.3 / sqrt(N) (100 ns window, 0.64 us
+        traces), slowly growing with the length of the traces, in which the peak of |A| is searched
+        (about 1.5 / sqrt(N) for 2.56 us). Traces that are zero everywhere do not contribute. NaN if all
+        traces are zero.
+
+        Parameters
+        ----------
+        targets : np.array(g, 3)
+            Target positions
+
+        window_width : float
+            Time window around the peak of the envelope of the summed trace (Default: 100 ns)
+
+        Returns
+        -------
+        coherence_fractions : np.array(g,)
+        """
+        _, coherence = self.get_signals(targets, kind="amplitude", window_width=window_width,
+                                        return_coherence=True)
+        return coherence
+
+    def get_signals(self, targets, kind="power", window_width=100 * units.ns, return_sum_traces=False,
+                    return_coherence=False):
         """
         Returns the signal of the beamformed trace for every target, as :func:`get_signal` does.
 
@@ -640,29 +857,36 @@ class FrequencyDomainBeamformer:
 
         window_width : float
             Time window around the peak of the envelope used for "power" and "hilbert_sum"
+            (and for the coherence fractions)
 
         return_sum_traces : bool
             If True, also return the summed traces, np.array(g, length) (Default: False)
+
+        return_coherence : bool
+            If True, also return the coherence fractions (see :meth:`get_coherence_fractions`),
+            np.array(g,) (Default: False)
 
         Returns
         -------
         signals : np.array(g,)
         sum_traces : np.array(g, length)
             Only if ``return_sum_traces`` is True
+        coherence_fractions : np.array(g,)
+            Only if ``return_coherence`` is True
         """
         if kind not in ("amplitude", "power", "hilbert_sum"):
             raise ValueError(f"get_signals(), kind = '{kind}' not supported")
 
-        analytic, _ = self.analytic_sum_traces(targets)
+        analytic, _, offsets, length = self._analytic_sum_traces(targets)
         envelope = np.abs(analytic)
         peaks = np.argmax(envelope, axis=1)
         rows = np.arange(len(analytic))
+        dt = self.sampling_interval
+        half_width = int(window_width / 2 // dt)
 
         if kind == "amplitude":
             signals = envelope[rows, peaks]
         else:
-            dt = self.sampling_interval
-            half_width = int(window_width / 2 // dt)
             window = (peaks[:, None] + np.arange(-half_width, half_width)[None, :]) % analytic.shape[1]
             scale = conversion_factor_integrated_signal * dt
             if kind == "power":
@@ -670,6 +894,9 @@ class FrequencyDomainBeamformer:
             else:
                 signals = np.sum(envelope[rows[:, None], window] * scale, axis=1)
 
+        result = [signals]
         if return_sum_traces:
-            return signals, analytic.real
-        return signals
+            result.append(analytic.real)
+        if return_coherence:
+            result.append(self._coherence_fractions(analytic, offsets, length, peaks, half_width))
+        return result[0] if len(result) == 1 else tuple(result)

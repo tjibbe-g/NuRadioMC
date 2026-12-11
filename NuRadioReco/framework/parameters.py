@@ -160,6 +160,7 @@ class showerParameters(Enum):
     interferometric_shower_maximum = 120  #: depth of the maximum of the longitudinal profile of the beam-formed signal
     interferometric_shower_axis = 121  #: shower axis (direction) derived from beam-formed signal
     interferometric_core = 122  #: core (intersection of shower axis with obs plane) derived from beam-formed signal
+    interferometric_coherence_fraction = 123  #: coherence fraction of the beam-formed signal at the interferometric shower maximum: max|A| / sum_i max|a_i| (Hilbert envelopes, see ``FrequencyDomainBeamformer.get_coherence_fractions``)
 
     fail_mode = 130  #: Type of fail during processing (interpolator, interferometry, etc.)
 

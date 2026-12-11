@@ -408,6 +408,52 @@ class efieldInterferometricDepthReco:
 
         return popt
 
+    def get_coherence_fraction(self, traces, times, station_positions, shower_axis, core, depth,
+                               window_width=100 * units.ns):
+        """
+        Returns the coherence fraction of the beamformed signal at a slant depth on the axis, or None
+        if that depth is not on the axis above the core.
+
+        CF = max_t |A(t)| / sum_i max_{t in W} |a_i(t)|, with A the analytic signal of the summed
+        voltage trace, a_i those of the shifted single traces and W the window around the peak of |A|.
+        It is computed in the same way as the beamformed signal of the chosen ``beamforming``:
+
+        * "frequency": :meth:`NuRadioReco.utilities.interferometry.FrequencyDomainBeamformer.get_coherence_fractions`
+          (tabulated delays, signals limited to ``passband``, on the ``sampling_interval`` grid)
+        * "time": :func:`NuRadioReco.utilities.interferometry.shift_traces_rit` and
+          :func:`NuRadioReco.utilities.interferometry.get_coherence_fraction` (exact delays, Fourier
+          shifts and ``scipy.signal.hilbert`` of the full-band traces, as :func:`interfere_traces_rit`
+          and :func:`get_signal`)
+
+        Parameters
+        ----------
+        traces, times, station_positions, shower_axis, core
+            As for :meth:`sample_longitudinal_profile`
+
+        depth : float
+            Slant depth in g/cm2, as the depths of :meth:`sample_longitudinal_profile` (no units applied)
+
+        window_width : float
+            Window around the peak of the beamformed envelope (Default: 100 ns, the window of the "power" signal)
+        """
+        zenith = hp.get_angle(np.array([0, 0, 1]), shower_axis)
+        try:
+            # here z coordinate of core has to be the altitude of the observation_level
+            dist = self._at.get_distance_xmax_geometric(zenith, depth, observation_level=core[-1])
+        except ValueError:
+            return None
+        if not dist >= 0:  # also catches NaN
+            return None
+        point = shower_axis * dist + core
+
+        if self._beamforming == "frequency":
+            beamformer = self._get_beamformer(traces, times, station_positions, shower_axis)
+            return float(beamformer.get_coherence_fractions(point, window_width=window_width)[0])
+
+        tstep = times[0, 1] - times[0, 0]
+        shifted_traces = interferometry.shift_traces_rit(point, station_positions, traces, times, tab=self._tab)
+        return float(interferometry.get_coherence_fraction(shifted_traces, tstep, window_width=window_width))
+
     def update_atmospheric_model_and_refractivity_table(self, shower):
         """
         Updates model of the atmosphere and tabulated, integrated refractive index according to shower properties.
@@ -547,6 +593,10 @@ class efieldInterferometricDepthReco:
         shower.set_parameter(
             shp.interferometric_shower_maximum, xrit * units.g / units.cm2
         )
+
+        coherence = self.get_coherence_fraction(traces_vxB, times, pos, shower_axis, core, xrit)
+        if coherence is not None:
+            shower.set_parameter(shp.interferometric_coherence_fraction, coherence)
 
         # TODO: Add calibration Xmax(Xrit, theta, ...)?
 
