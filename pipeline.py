@@ -117,6 +117,19 @@ LOFAR_PATH = (
 STAR_PATH = "/vol/astro5/lofar/tgottmer/simfiles/sim-detector.json"
 NOISE_ARR = np.load("/vol/astro5/lofar/tgottmer/simfiles/lofar_real_noise_library.npy")
 
+# Module instances are created once and reused for every simulation: register_run keeps a
+# reference to every module instance that ever ran (for end() and the timing summary at exit),
+# so new instances per simulation are never freed (~250 MB per event, mostly the refractivity
+# tables of the RIT modules and the CoREAS interpolators). begin() is still called for every
+# simulation, as before, which resets their state (and clears the antenna-response cache of the
+# efieldToVoltageConverter, which only notices a change in the number of frequencies).
+_coreas_reader = readCoREASDetector()
+_event_type_identifier = eventTypeIdentifier()
+_efield_to_voltage = efieldToVoltageConverter()
+_resampler = channelResampler()
+_interferometric_depth_module = efieldInterferometricDepthReco()
+_axis_reco = efieldInterferometricAxisReco()
+
 
 def set_fluence_of_efields(
     function, sim_station, quantity=efp.signal_energy_fluence
@@ -249,8 +262,7 @@ def read_event(
     logger.info(
         f"Interpolating E-fields onto LOFAR antenna positions for stations: {station_ids}"
     )
-    readCoREASDetector_inst = readCoREASDetector()
-
+    readCoREASDetector_inst = _coreas_reader
     readCoREASDetector_inst.begin(
         event_file,
         log_level=logging.WARNING,
@@ -275,13 +287,13 @@ def read_event(
 
         # --- Step 2: Update event object with correct time information ---
         # Set the correct time for each station in the newly created event
-        identifier = eventTypeIdentifier()
+        identifier = _event_type_identifier
         identifier.begin()
 
-        convert = efieldToVoltageConverter()
+        convert = _efield_to_voltage
         convert.begin()
 
-        resampler = channelResampler()
+        resampler = _resampler
         # v_to_e_converter = voltageToEfieldConverterPerChannelGroup()
         # v_to_e_converter.begin(use_MC_direction=True)
 
@@ -632,9 +644,9 @@ def generate_data(
     star_dict = {}
     lofar_dict = {}
     station_ids_star = [1]
-    interferometric_depth_module = efieldInterferometricDepthReco()
+    interferometric_depth_module = _interferometric_depth_module
     interferometric_depth_module.begin(debug=debug)
-    axis_reco = efieldInterferometricAxisReco()
+    axis_reco = _axis_reco
     axis_reco.begin(debug=debug)
 
     for i, (event_file, long_file) in enumerate(zip(event_files, long_files)):
