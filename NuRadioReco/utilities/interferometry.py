@@ -509,16 +509,45 @@ def get_intersection_between_line_and_plane(plane_normal, plane_anchor, line_dir
     return psi
 
 
+def _integrated_refractivity_flat(tab, heights):
+    """
+    Vectorised ``RefractivityTable.get_integrated_refractivity_for_height_tabulated`` (radiotools 0.2.5),
+    including its special case h == 0, its extrapolation beyond the table and its int() truncation,
+    so that it returns the same values element by element.
+    """
+    h = np.asarray(heights, dtype=float)
+    table = tab._refractivity_integrated_table_flat
+    n = len(tab._heights)
+    fidx = (h - tab._heights[0]) / tab._height_increment
+    idx = np.trunc(fidx).astype(int)
+    f = fidx - idx
+    out = np.empty_like(h)
+    inner = idx < n - 1
+    out[inner] = (1 - f[inner]) * table[idx[inner]] + f[inner] * table[idx[inner] + 1]
+    slope10 = (table[-1] - table[-10]) / 10
+    out[~inner] = table[-1] + slope10 * (fidx[~inner] - n)
+    out[h == 0] = tab._refractivity_at_sea_level
+    return out
+
+
 def make_delay_function(tab, positions, axis, max_height=100 * units.km, n_heights=4000,
                         check=True, tolerance=0.01 * units.ns):
     """
     Returns a vectorised version of :func:`get_time_shifts_rit` for a compact array.
 
-    The effective refractivity between a target and the array is tabulated once, against the
-    height of the target, along ``axis`` from the array centre. For a compact, nearly flat array
-    (e.g. the LOFAR core) the effective refractivity differs between antennas by ~1e-8, which is
-    far below the precision needed here. This is checked against :func:`get_time_shifts_rit`
-    when ``check`` is True.
+    ``tab.get_refractivity_between_two_points_tabulated`` treats a target-antenna pair with the
+    flat-atmosphere formula if the local zenith angle of the line is below the smallest zenith angle of
+    a curved table (50 deg in radiotools), and with the curved table otherwise. The two differ by up to
+    ~30 ps for LOFAR geometries, so the delays are calculated pair by pair in the same regime:
+
+    * flat pairs: radiotools' flat formula, vectorised (the same values as the radiotools call);
+    * curved pairs, if the axis itself lies in the curved regime: the effective refractivity tabulated
+      once along ``axis`` from the array centre against the height of the target (for a compact array
+      it differs between antennas by ~1e-8);
+    * all other pairs (curved pairs off an axis in the flat regime, pairs within 1e-6 rad of the
+      boundary, targets less than 1 m above an antenna): the exact radiotools call.
+
+    This is checked against :func:`get_time_shifts_rit` when ``check`` is True.
 
     Parameters
     ----------
@@ -551,6 +580,7 @@ def make_delay_function(tab, positions, axis, max_height=100 * units.km, n_heigh
         shape (m, n) (in ns, like :func:`get_time_shifts_rit`)
     """
     from scipy.interpolate import CubicSpline
+    from radiotools.atmosphere import models as atm_models
 
     positions = np.asarray(positions, dtype=float)
     axis = np.asarray(axis, dtype=float)
@@ -558,23 +588,53 @@ def make_delay_function(tab, positions, axis, max_height=100 * units.km, n_heigh
     if axis[2] < 0.1:
         raise ValueError("The axis has to point upwards (zenith < ~84 deg) to tabulate the refractivity")
 
+    r_e = atm_models.r_e
+    curved = bool(getattr(tab, "_curved", False))
+    min_zenith = float(np.amin(tab._zeniths)) if curved else np.inf
+    boundary = 1e-6  # rad; pairs this close to min_zenith are calculated exactly
+
+    # antennas on a spherical earth, as radiotools.helper.get_local_zenith / get_local_altitude
+    # (get_local_altitude is a norm, i.e. it returns |altitude|)
+    centre = positions + np.array([0, 0, r_e])
+    centre_norm = np.linalg.norm(centre, axis=1)
+    up = centre / centre_norm[:, None]
+    altitude_antennas = np.abs(centre_norm - r_e)
+    integrated_antennas = _integrated_refractivity_flat(tab, altitude_antennas)
+
     ref = positions.mean(axis=0)
-    heights = np.geomspace(1 * units.m, max_height, n_heights)  # above the array centre
-    table_points = ref[None, :] + axis[None, :] * (heights / axis[2])[:, None]
-    neff = np.array([tab.get_refractivity_between_two_points_tabulated(p, ref) for p in table_points])
-    spline = CubicSpline(np.log(heights), neff)
+    use_table = curved and np.arccos(axis[2]) > min_zenith + np.deg2rad(0.05)
+    if use_table:
+        heights = np.geomspace(1 * units.m, max_height, n_heights)  # above the array centre
+        table_points = ref[None, :] + axis[None, :] * (heights / axis[2])[:, None]
+        neff = np.array([tab.get_refractivity_between_two_points_tabulated(p, ref) for p in table_points])
+        spline = CubicSpline(np.log(heights), neff)
 
     def delays(targets):
         targets = np.atleast_2d(np.asarray(targets, dtype=float))
-        dheight = targets[:, 2] - ref[2]
-        inside = (dheight >= heights[0]) & (dheight <= heights[-1])
-        effective_refractivity = np.zeros(len(targets))
-        effective_refractivity[inside] = spline(np.log(dheight[inside]))
-        distances = np.linalg.norm(targets[:, None, :] - positions[None, :, :], axis=-1)
-        tshifts = distances * (1 + effective_refractivity[:, None]) / constants.c * units.s
-        for idx in np.flatnonzero(~inside):  # outside of the table: exact calculation
-            tshifts[idx] = get_time_shifts_rit(targets[idx], positions, tab)
-        return tshifts
+        line = targets[:, None, :] - positions[None, :, :]
+        distances = np.linalg.norm(line, axis=-1)
+        zenith = np.arccos(np.clip(np.einsum("gnk,nk->gn", line, up) / distances, -1, 1))
+        altitude_targets = np.abs(np.linalg.norm(targets + np.array([0, 0, r_e]), axis=1) - r_e)
+        dheight = altitude_targets[:, None] - altitude_antennas[None, :]
+
+        effective_refractivity = np.full(distances.shape, np.nan)
+        flat = (zenith < min_zenith - boundary) & (dheight > 1 * units.m)
+        integrated = _integrated_refractivity_flat(tab, altitude_targets)[:, None] - integrated_antennas[None, :]
+        effective_refractivity[flat] = integrated[flat] / dheight[flat]
+
+        if use_table:
+            dheight_ref = targets[:, 2] - ref[2]
+            inside = (dheight_ref >= heights[0]) & (dheight_ref <= heights[-1])
+            along_axis = np.zeros(len(targets))
+            along_axis[inside] = spline(np.log(dheight_ref[inside]))
+            on_table = (zenith > min_zenith + boundary) & inside[:, None]
+            effective_refractivity[on_table] = np.broadcast_to(along_axis[:, None], distances.shape)[on_table]
+
+        for idx, jdx in zip(*np.nonzero(np.isnan(effective_refractivity))):  # exact radiotools call
+            effective_refractivity[idx, jdx] = tab.get_refractivity_between_two_points_tabulated(
+                targets[idx], positions[jdx])
+
+        return distances * (1 + effective_refractivity) / constants.c * units.s
 
     if check:
         # points along the axis and 300 m off it (perpendicular, horizontal and "vertical")

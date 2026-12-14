@@ -337,12 +337,38 @@ class efieldInterferometricDepthReco:
             popt : list
                 List of fitted Gauss parameters (amplitude, position, width)
 
+        If the coarse profile is all zero or not finite, or its maximum stays within 3 coarse points of
+        the depth limits (0 and ~2000 g/cm^2), no fit is made: popt is [nan, nan, nan], the covariance
+        (``self._peak_fit_pcov``) is all inf, depths_final and signals_final are empty and a warning is logged.
+
         """
+        min_depth, max_depth = 0, 2000
+
+        def add_depth(depths, signals_tmp, depth_add):
+            signal_add, fig = self.sample_longitudinal_profile(
+                traces, times, station_positions, shower_axis, core, depths=[depth_add],
+            )
+            plt.close(fig)  # close unneccesary plot
+            if depth_add > depths[-1]:
+                return np.append(depths, depth_add), np.append(signals_tmp, signal_add)
+            return np.append(depth_add, depths), np.append(signal_add, signals_tmp)
+
+        def failed(depths, signals_tmp, reason):
+            logger.warning(f"Depth fit skipped, X_RIT set to NaN: {reason}")
+            self._peak_fit_pcov = np.full((3, 3), np.inf)
+            self._final_sum_trace = None
+            popt = np.full(3, np.nan)
+            if return_profile:
+                return depths, np.array([]), signals_tmp, np.array([]), popt
+            return popt
 
         depths = np.arange(lower_depth, upper_depth, bin_size)
         signals_tmp, self._initial_sum_trace = self.sample_longitudinal_profile(
             traces, times, station_positions, shower_axis, core, depths=depths
         )
+
+        if not np.all(np.isfinite(signals_tmp)) or not np.amax(signals_tmp) > 0:
+            return failed(depths, signals_tmp, "the coarse profile is all zero or not finite")
 
         # if max signal is at the upper edge add points there
         if np.argmax(signals_tmp) >= len(depths) - 4:
@@ -382,10 +408,25 @@ class efieldInterferometricDepthReco:
                 if not np.argmax(signals_tmp) == 0 or depth_add <= 0:
                     break
 
+        # the fine window below needs 3 coarse points on each side of the maximum (no negative
+        # or out-of-range indices): extend further, re-checking both edges, within the depth limits
+        while True:
+            idx_max = np.argmax(signals_tmp)
+            if idx_max > len(depths) - 4 and depths[-1] + bin_size <= max_depth:
+                depths, signals_tmp = add_depth(depths, signals_tmp, depths[-1] + bin_size)
+            elif idx_max < 3 and depths[0] - bin_size >= min_depth:
+                depths, signals_tmp = add_depth(depths, signals_tmp, depths[0] - bin_size)
+            else:
+                break
+        if not np.all(np.isfinite(signals_tmp)):
+            return failed(depths, signals_tmp, "the coarse profile is not finite")
+        if idx_max < 3 or idx_max > len(depths) - 4:
+            return failed(depths, signals_tmp, f"the maximum ({depths[idx_max]:.0f} g/cm2) is within 3 points of "
+                          f"the scanned range {depths[0]:.0f}-{depths[-1]:.0f} g/cm2")
+
         # popt, pkov = curve_fit(normal, depths, signals_tmp, p0=[np.amax(
         #     signals_tmp), depths[np.argmax(signals_tmp)], 100], maxfev=1000)
 
-        idx_max = np.argmax(signals_tmp)
         depths_final = np.linspace(
             depths[idx_max - 3], depths[idx_max + 3], 26
         )  # 4 g/cm2 bins
@@ -454,6 +495,20 @@ class efieldInterferometricDepthReco:
         shifted_traces = interferometry.shift_traces_rit(point, station_positions, traces, times, tab=self._tab)
         return float(interferometry.get_coherence_fraction(shifted_traces, tstep, window_width=window_width))
 
+    def _window_arguments(self, shower, window_mode):
+        """
+        Keyword arguments for :func:`get_station_data` for the window mode. For "geometric" the reference
+        geometry is the input geometry of ``shower`` (``use_interferometric_axis=False``); the diagnostics
+        are collected in ``self._window_info``. Call after :meth:`update_atmospheric_model_and_refractivity_table`.
+        """
+        self._window_info = {"window_mode": window_mode}
+        if window_mode != "geometric":
+            return dict(window_mode=window_mode)
+        ref_core, ref_axis, _ = get_geometry_and_transformation(shower, False)
+        reference = dict(core=ref_core, axis=ref_axis, atmosphere=self._at, refractivity_table=self._tab,
+                         passband=self._passband)
+        return dict(window_mode=window_mode, reference=reference, diagnostics=self._window_info)
+
     def update_atmospheric_model_and_refractivity_table(self, shower):
         """
         Updates model of the atmosphere and tabulated, integrated refractive index according to shower properties.
@@ -508,7 +563,8 @@ class efieldInterferometricDepthReco:
         tolerance=1.2e3,
         single_polarization=False,
         hist_reject=True,
-        all_traces=False
+        all_traces=False,
+        window_mode="argmax",
     ):
         """
         Run interferometric reconstruction of depth of coherent signal.
@@ -542,6 +598,11 @@ class efieldInterferometricDepthReco:
 
         use_interferometric_axis: bool
             if True, use the interferometric axis stored in shower parameters
+
+        window_mode : str
+            "argmax" (default) or "geometric": how the trace windows are chosen, see :func:`get_station_data`.
+            The geometric windows use the input geometry of the shower (never the interferometric axis).
+            The diagnostics of a geometric selection are stored in ``self._window_info``.
         """
 
         # TODO: Mimic imperfect time syncronasation by adding a time jitter here?
@@ -569,6 +630,7 @@ class efieldInterferometricDepthReco:
             single_polarization,
             hist_reject,
             all_traces,
+            **self._window_arguments(shower, window_mode),
         )
 
         if long_plot:
@@ -582,7 +644,8 @@ class efieldInterferometricDepthReco:
             ax.plot(depths, signals_tmp, ".")
             ax.plot(depths_final, signals_final, ".")
             ax.plot(depths_final, normal(depths_final, *rit_parameters))
-            ax.axvline(rit_parameters[1])
+            if np.isfinite(rit_parameters[1]):
+                ax.axvline(rit_parameters[1])
             self._long_profile_plot = fig
         else:
             rit_parameters = self.reconstruct_interferometric_depth(
@@ -594,7 +657,9 @@ class efieldInterferometricDepthReco:
             shp.interferometric_shower_maximum, xrit * units.g / units.cm2
         )
 
-        coherence = self.get_coherence_fraction(traces_vxB, times, pos, shower_axis, core, xrit)
+        coherence = None
+        if np.isfinite(xrit):  # the depth fit returns NaN if it failed
+            coherence = self.get_coherence_fraction(traces_vxB, times, pos, shower_axis, core, xrit)
         if coherence is not None:
             shower.set_parameter(shp.interferometric_coherence_fraction, coherence)
 
@@ -1094,7 +1159,8 @@ class efieldInterferometricAxisReco(efieldInterferometricDepthReco):
         bootstrap=False,
         single_polarization=False,
         hist_reject=True,
-        all_traces=False
+        all_traces=False,
+        window_mode="argmax",
     ):
         """
         Run interferometric reconstruction of depth of coherent signal.
@@ -1119,6 +1185,10 @@ class efieldInterferometricAxisReco(efieldInterferometricDepthReco):
 
         n_samples: int
             Take specified number of samples around peak, if None use full trace
+
+        window_mode : str
+            "argmax" (default) or "geometric": how the trace windows are chosen, see :func:`get_station_data`.
+            The diagnostics of a geometric selection are stored in ``self._window_info``.
         """
 
         # TODO: Mimic imperfect time syncronasation by adding a time jitter here?
@@ -1146,6 +1216,7 @@ class efieldInterferometricAxisReco(efieldInterferometricDepthReco):
             single_polarization,
             hist_reject,
             all_traces,
+            **self._window_arguments(shower, window_mode),
         )
         
 
@@ -1249,6 +1320,9 @@ def get_station_data(
     single_polarization=True,
     hist_reject=True,
     all_traces=False,
+    window_mode="argmax",
+    reference=None,
+    diagnostics=None,
 ):
     """
     Returns station data in a proper format
@@ -1289,6 +1363,19 @@ def get_station_data(
         If true, start time found using the histogram rejection. Afterwards takes n_sampling number
         of samples for all traces within event.
 
+    window_mode : str
+        "argmax" (default): the windows and selection described above.
+        "geometric": see :func:`get_station_data_geometric` (voltage traces, single polarisation only);
+        ``tolerance`` and ``hist_reject`` are ignored, ``all_traces=True`` raises, ``n_sampling`` and
+        ``reference`` are required.
+
+    reference : dict or None
+        Only for window_mode "geometric": the reference geometry, see :func:`get_station_data_geometric`.
+
+    diagnostics : dict or None
+        Only for window_mode "geometric": if a dict is given, it is filled with the per-run diagnostics
+        of :func:`get_station_data_geometric`.
+
     Returns
     -------
 
@@ -1306,6 +1393,21 @@ def get_station_data(
     stations : np.array
         Corresponding stations with positions/selected channels
     """
+    if window_mode not in ("argmax", "geometric"):
+        raise ValueError(f"window_mode has to be 'argmax' or 'geometric', not '{window_mode}'")
+    if window_mode == "geometric":
+        if all_traces:
+            raise ValueError("window_mode 'geometric' cannot be combined with all_traces=True "
+                             "(all_traces needs the hist_reject bin)")
+        if n_sampling is None:
+            raise ValueError("window_mode 'geometric' needs n_sampling")
+        if not (use_voltage_trace and single_polarization):
+            raise ValueError("window_mode 'geometric' is only implemented for voltage traces with "
+                             "single_polarization=True")
+        if reference is None:
+            raise ValueError("window_mode 'geometric' needs the reference geometry")
+        return get_station_data_geometric(evt, det, n_sampling, reference, use_MC_pulses=use_MC_pulses,
+                                          diagnostics=diagnostics)
 
     final_traces = []
     times = []
@@ -1539,6 +1641,150 @@ def get_station_data(
         return final_traces, times, pos, stations
     else:
         return final_traces, times, pos, None
+
+
+GEOMETRIC_WINDOW_DATA_GRID = 5 * units.ns  # window starts are rounded to LOFAR's 200 MHz sampling grid
+
+
+def get_station_data_geometric(evt, det, n_sampling, reference, use_MC_pulses=False, diagnostics=None,
+                               search_half_width=1000 * units.ns, t0_sampling_interval=1.25 * units.ns):
+    """
+    Returns station data (voltage traces, single polarisation) in windows placed at the expected
+    arrival time of the pulse instead of around the maximum of each trace (window_mode "geometric").
+
+    1. The polarisation is chosen as by :func:`get_station_data`: the one with the larger mean of the
+       maxima of the windows around the trace maxima (``window_trace``).
+    2. All-zero traces of that polarisation are skipped (and counted).
+    3. Reference point: ``reference["depth"]`` (default 650 g/cm^2) on the reference axis; delays
+       tau_i = :func:`NuRadioReco.utilities.interferometry.get_time_shifts_rit` from it to each antenna.
+    4. T0: time of the peak of the Hilbert envelope of the beamformed sum of the full traces towards
+       that point (:class:`NuRadioReco.utilities.interferometry.FrequencyDomainBeamformer`, ``reference["passband"]``,
+       output on a ``t0_sampling_interval`` grid), searched within +- ``search_half_width`` of the seed
+       median_i(time of max|trace_i| - tau_i).
+    5. Window: ``n_sampling`` samples centred on T0 + tau_i, start rounded to the 5 ns data grid,
+       clamped to the trace (clamps are counted). All traces must have the same length.
+
+    No histogram rejection is applied.
+
+    Parameters
+    ----------
+    evt : Event
+
+    det : Detector
+
+    n_sampling : int
+        Window length in samples
+
+    reference : dict
+        "core" (array(3,), z = observation level), "axis" (array(3,), unit vector pointing to the
+        source), "atmosphere" (radiotools ``Atmosphere``, for ``get_distance_xmax_geometric``),
+        "refractivity_table" (radiotools ``RefractivityTable``), "passband" (tuple of float) and
+        optionally "depth" (slant depth of the reference point in g/cm^2, no units; default 650).
+
+    use_MC_pulses : bool
+        As in :func:`get_station_data` (selects the station object; the traces are the channels of
+        ``evt``'s station in both cases)
+
+    diagnostics : dict or None
+        If a dict is given, it is filled with: "window_mode", "polarization", "channel_ids",
+        "stations", "n_used", "n_zero_skipped", "n_clamped", "window_start" (times of the first
+        window samples), "t0", "seed", "t0_minus_seed", "peak_inside_search", "reference_point".
+
+    search_half_width : float
+        Half width of the T0 search around the seed (Default: 1 us)
+
+    t0_sampling_interval : float
+        Output sampling interval of the beamformed trace used to find T0 (Default: 1.25 ns)
+
+    Returns
+    -------
+    traces, times, positions, stations : np.array
+        As :func:`get_station_data` with single_polarization=True
+    """
+    pairs = {"x": [], "y": []}  # (station id, channel id, trace, times, position)
+    for station in evt.get_stations():
+        if use_MC_pulses:
+            station = station.get_sim_station()
+        station_id = station.get_id()
+        channels_in_station = det.get_channel_ids(station_id)
+        for i in range(0, len(channels_in_station), 2):
+            x_id = channels_in_station[i]
+            y_id = channels_in_station[i + 1]
+            channel_pos = np.array([
+                det.get_channel(station_id, x_id)["ant_position_x"],
+                det.get_channel(station_id, x_id)["ant_position_y"],
+                det.get_channel(station_id, x_id)["ant_position_z"],
+            ]) + det.get_absolute_position(station_id)
+            for pol, channel_id in (("y", y_id), ("x", x_id)):
+                try:
+                    channel = evt.get_station(station_id).get_channel(channel_id)
+                except KeyError:
+                    continue
+                pairs[pol].append((station_id, channel_id, channel.get_trace(), channel.get_times(), channel_pos))
+
+    # 1. polarisation as in get_station_data: mean of the maxima of the argmax windows
+    window_max_mean = {}
+    for pol in ("x", "y"):
+        windows = [window_trace(trace, time, n_sampling)[0] for _, _, trace, time, _ in pairs[pol]]
+        length = max(len(w) for w in windows)
+        window_max_mean[pol] = np.array([np.pad(w, (0, length - len(w))) for w in windows]).max(axis=1).mean()
+    polarization = "x" if window_max_mean["x"] > window_max_mean["y"] else "y"
+
+    # 2. skip all-zero traces
+    channels = [c for c in pairs[polarization] if np.any(c[2])]
+    n_zero = len(pairs[polarization]) - len(channels)
+    lengths = {len(c[2]) for c in channels}
+    if len(lengths) != 1:
+        raise ValueError(f"window_mode 'geometric' needs traces of equal length, found lengths {sorted(lengths)}")
+    traces = np.array([c[2] for c in channels])
+    times = np.array([c[3] for c in channels])
+    positions = np.array([c[4] for c in channels])
+    stations = np.array([c[0] for c in channels])
+    dt = times[0, 1] - times[0, 0]
+    ratio = int(round(GEOMETRIC_WINDOW_DATA_GRID / dt))
+    if n_sampling > traces.shape[1]:
+        raise ValueError(f"n_sampling ({n_sampling}) is longer than the traces ({traces.shape[1]} samples)")
+
+    # 3. reference point and delays
+    core = np.asarray(reference["core"], dtype=float)
+    axis = np.asarray(reference["axis"], dtype=float)
+    zenith = np.arccos(axis[2])
+    dist = reference["atmosphere"].get_distance_xmax_geometric(
+        zenith, reference.get("depth", 650.0), observation_level=core[-1])
+    point = axis * dist + core
+    tau = interferometry.get_time_shifts_rit(point, positions, reference["refractivity_table"])
+
+    # 4. T0 from the beamformed envelope, searched around the seed
+    rows = np.arange(len(traces))
+    seed = float(np.median(times[rows, np.argmax(np.abs(traces), axis=1)] - tau))
+    beamformer = interferometry.FrequencyDomainBeamformer(
+        traces, times, lambda targets: np.atleast_2d(tau), passband=reference["passband"],
+        output_sampling_interval=t0_sampling_interval)
+    analytic, t_first = beamformer.analytic_sum_traces(np.zeros((1, 3)))
+    envelope = np.abs(analytic[0])
+    t_beam = t_first[0] + np.arange(len(envelope)) * beamformer.sampling_interval
+    in_search = np.abs(t_beam - seed) <= search_half_width
+    k = np.argmax(np.where(in_search, envelope, -1))
+    t0 = float(t_beam[k])
+
+    # 5. windows centred on the expected arrival times
+    t_expected = t0 + tau
+    span = n_sampling * dt
+    starts = np.round((t_expected - span / 2 - times[:, 0]) / GEOMETRIC_WINDOW_DATA_GRID).astype(int) * ratio
+    clamped = (starts < 0) | (starts + n_sampling > traces.shape[1])
+    starts = np.clip(starts, 0, traces.shape[1] - n_sampling)
+    idx = starts[:, None] + np.arange(n_sampling)[None, :]
+    out_traces, out_times = traces[rows[:, None], idx], times[rows[:, None], idx]
+
+    if n_zero or clamped.any():
+        logger.info(f"geometric windows: {n_zero} all-zero traces skipped, {int(clamped.sum())} windows clamped")
+    if diagnostics is not None:
+        diagnostics.update(
+            window_mode="geometric", polarization=polarization, channel_ids=[int(c[1]) for c in channels],
+            stations=[int(c[0]) for c in channels], n_used=len(channels), n_zero_skipped=int(n_zero),
+            n_clamped=int(clamped.sum()), window_start=out_times[:, 0].tolist(), t0=t0, seed=seed,
+            t0_minus_seed=t0 - seed, peak_inside_search=bool(in_search[k]), reference_point=point.tolist())
+    return out_traces, out_times, positions, stations
 
 
 def window_trace(trace: np.ndarray, time: np.ndarray, n_sampling: int):
