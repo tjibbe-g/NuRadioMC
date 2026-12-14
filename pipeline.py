@@ -38,6 +38,7 @@ import logging
 import datetime
 import re
 import shutil
+import zlib
 import plotly.graph_objects
 import matplotlib.figure
 
@@ -116,6 +117,31 @@ LOFAR_PATH = (
 # )
 STAR_PATH = "/vol/astro5/lofar/tgottmer/simfiles/sim-detector.json"
 NOISE_ARR = np.load("/vol/astro5/lofar/tgottmer/simfiles/lofar_real_noise_library.npy")
+
+# Interferometry settings shared by data (lofar_processing) and simulations. The traces stay at
+# LOFAR's 200 MHz; the beamformed traces are evaluated on a 0.15625 ns grid (divides 5 ns and 1.25 ns;
+# removes the ~6 g/cm2 output-grid noise of X_RIT seen at 1.25 ns, T1/T3 of 10 Dec 2026).
+# Window lengths are in samples at 200 MHz: 512 = 2560 ns (axis), 256 = 1280 ns (depth).
+RIT_SAMPLING_INTERVAL = 0.15625 * units.ns
+# Trace windows for RIT: "argmax" (around each trace maximum, with hist_reject) or "geometric" (at the
+# expected arrival time from the input geometry, no hist_reject); see get_station_data in
+# efieldRadioInterferometricReconstruction. "geometric" is untested at low SNR.
+RIT_WINDOW_MODE = "geometric"
+# Noise of the simulations embedded in the event's data noise blocks (ch_params):
+# "per_sim": each simulation gets its own realisation, a circular shift of the event's noise blocks by a
+#   random number of samples, the same shift for every channel of that simulation (keeps the correlations
+#   between channels). The seed comes from the event id and the simulation file, so reruns are identical.
+#   The wrap-around point stays at least a quarter block away from the block centre, where the pulse sits.
+# "shared": every simulation of the event gets the same noise blocks (the behaviour before 14 Dec 2026).
+SIM_NOISE_REALISATION = "per_sim"
+# Amplitude of the simulated pulses before they are put into the data noise:
+# "best_energy": scaled by E_best / E_sim, with E_best the "energy" of the 2021 table for the event (eV),
+#   passed as ch_params["energy_best"], and E_sim the CoREAS primary energy of the simulation. The 2021
+#   production sims are at 0.67 E_best in the median (turbo run, 14 Dec 2026), i.e. ~1.5x too weak.
+# "as_simulated": no scaling.
+SIM_AMPLITUDE = "best_energy"
+AXIS_N_SAMPLES = 512
+DEPTH_N_SAMPLES = 256
 
 # Module instances are created once and reused for every simulation: register_run keeps a
 # reference to every module instance that ever ran (for end() and the timing summary at exit),
@@ -202,6 +228,22 @@ def embed_in_noise(trace, times, block, dt_noise, t_center=0.0, pad=200):
         start = t_out[k[0]] - (ts[0] - pad * dts)
         sig[k[0]:k[-1] + 1] = _shifted(xp, dts, start, dt_noise, k.size)
     return blk + sig, t_out
+
+
+def noise_shift_for_simulation(event_id, event_file, n):
+    """Circular shift (in samples) of the event's noise blocks for one simulation.
+
+    Seeded from the event id and the last three parts of the simulation path
+    (<run>/<primary>/SIMxxxxxx.hdf5), so the same simulation always gets the same shift.
+    np.roll(block, k) puts the wrap-around between samples k - 1 and k; k is drawn uniformly from the
+    shifts that keep it at least n // 4 samples away from the block centre n // 2, where embed_in_noise
+    places the simulated pulse.
+    """
+    key = f"{int(event_id)}/" + "/".join(Path(event_file).parts[-3:])
+    rng = np.random.default_rng(zlib.crc32(key.encode()))
+    quarter = n // 4
+    u = int(rng.integers(0, n - 2 * quarter + 1))      # n - 2 * quarter + 1 allowed shifts
+    return (n // 2 + quarter + u) % n
 
 
 def read_event(
@@ -297,6 +339,24 @@ def read_event(
         # v_to_e_converter = voltageToEfieldConverterPerChannelGroup()
         # v_to_e_converter.begin(use_MC_direction=True)
 
+        # One noise realisation and one amplitude factor per simulation (see SIM_NOISE_REALISATION and
+        # SIM_AMPLITUDE at the top of this file); only used when the data noise blocks are given.
+        noise_shift, amplitude_factor = 0, 1.0
+        if add_noise and ch_params:
+            if SIM_NOISE_REALISATION == "per_sim":
+                noise_shift = noise_shift_for_simulation(event_id, event_file, int(ch_params["info"]["n"]))
+            elif SIM_NOISE_REALISATION != "shared":
+                raise ValueError(f"SIM_NOISE_REALISATION has to be 'per_sim' or 'shared', not {SIM_NOISE_REALISATION!r}")
+            if SIM_AMPLITUDE == "best_energy":
+                if ch_params.get("energy_best") is None:
+                    raise ValueError("SIM_AMPLITUDE = 'best_energy' needs ch_params['energy_best'] (eV); "
+                                     "pass it or set SIM_AMPLITUDE = 'as_simulated'")
+                energy_sim = event.get_first_sim_shower().get_parameter(shp.energy)
+                amplitude_factor = float(ch_params["energy_best"]) * units.eV / energy_sim
+            elif SIM_AMPLITUDE != "as_simulated":
+                raise ValueError(f"SIM_AMPLITUDE has to be 'best_energy' or 'as_simulated', not {SIM_AMPLITUDE!r}")
+            logger.info(f"{event_id} {sim_id}: noise shift {noise_shift} samples, amplitude factor {amplitude_factor:.4f}")
+
         for station in event.get_stations():
             station.set_station_time(event_time)
             identifier.run(event, station, "forced", "cosmic_ray")
@@ -321,7 +381,8 @@ def read_event(
                             #     rat = 1
                                 
                             # trace = rat * trace
-                            trace, times = embed_in_noise(trace, channel.get_times(), noise[channel_id], info["dt"])                            
+                            trace, times = embed_in_noise(amplitude_factor * trace, channel.get_times(),
+                                                          np.roll(noise[channel_id], noise_shift), info["dt"])                            
                             channel.set_trace(trace, sampling_rate=channel.get_sampling_rate())
                             channel.set_trace_start_time(times[0])
                         except KeyError:
@@ -342,7 +403,7 @@ def read_event(
                         channel.apply_time_shift(-1 * jitter * units.ns)
 
             logging.info("Upsampling...")
-            resampler.run(event, station, det, 0.8 * units.GHz)
+            # resampler.run(event, station, det, 0.8 * units.GHz)
             # logging.info("Converting to efields...")
             # v_to_e_converter.run(event, station, det)
 
@@ -444,11 +505,12 @@ def calc_interferometetric_depth(
             use_MC_geometry=True,
             use_MC_pulses=False,
             use_voltage_traces=True,
-            n_samples=1024,
+            n_samples=DEPTH_N_SAMPLES,
             use_interferometric_axis=True,
             single_polarization=True,
             hist_reject=True,
-            all_traces=False
+            all_traces=False,
+            window_mode=RIT_WINDOW_MODE,
         )
     except RuntimeError:
         logger.error(
@@ -645,9 +707,9 @@ def generate_data(
     lofar_dict = {}
     station_ids_star = [1]
     interferometric_depth_module = _interferometric_depth_module
-    interferometric_depth_module.begin(debug=debug)
+    interferometric_depth_module.begin(debug=debug, sampling_interval=RIT_SAMPLING_INTERVAL)
     axis_reco = _axis_reco
-    axis_reco.begin(debug=debug)
+    axis_reco.begin(debug=debug, sampling_interval=RIT_SAMPLING_INTERVAL)
 
     for i, (event_file, long_file) in enumerate(zip(event_files, long_files)):
         failed = False  # used to check if reading failed -> if so skip interferometry but store data
@@ -731,14 +793,15 @@ def generate_data(
                     use_MC_geometry=True,
                     use_MC_pulses=False,
                     use_voltage_traces=True,
-                    n_samples=2048,
+                    n_samples=AXIS_N_SAMPLES,
                     cross_section_size=200,
                     cross_section_spacing=[10, 10, 10, 10, 10, 10],
                     depths=[400, 500, 600, 700, 800, 900],
                     bootstrap=True,
                     single_polarization=True,
                     hist_reject=True,
-                    all_traces=False
+                    all_traces=False,
+                    window_mode=RIT_WINDOW_MODE,
                 )
                 lofar_ax_cov = axis_reco._axis_pcov
 

@@ -185,9 +185,9 @@ def lofar_data_processing(
     data_dict = {}
 
     interferometric_depth_module = efieldInterferometricDepthReco()
-    interferometric_depth_module.begin(debug=True)
+    interferometric_depth_module.begin(debug=True, sampling_interval=pipeline.RIT_SAMPLING_INTERVAL)
     axis_reco = efieldInterferometricAxisReco()
-    axis_reco.begin(debug=False)
+    axis_reco.begin(debug=False, sampling_interval=pipeline.RIT_SAMPLING_INTERVAL)
 
     os.makedirs(output_dir, exist_ok=True)
     os.makedirs(output_dir.parent / "logs", exist_ok=True)
@@ -287,14 +287,15 @@ def lofar_data_processing(
             for ch in station.iter_channels():
                 event_dict[ch.get_id()] = {"trace": ch.get_trace(), "time": ch.get_times()}
         snrs, noise_blocks, info = snr_and_noise(event_dict, next(iter(event_dict.values()))["time"][32768], search=1e4)
-        ch_params = {"snrs": snrs, "noise": noise_blocks, "info": info}
+        ch_params = {"snrs": snrs, "noise": noise_blocks, "info": info,
+                     "energy_best": float(series.at["energy"])}  # eV, for pipeline.SIM_AMPLITUDE
         
         # Upsample to 0.4 GHz
-        logger.info("Resampling...")
-        resampler.begin()
-        for station in evt.get_stations():
-            resampler.run(evt, station, det, sampling_rate=0.8 * units.GHz)
-        resampler.end()
+        # logger.info("Resampling...")
+        # resampler.begin()
+        # for station in evt.get_stations():
+        #     resampler.run(evt, station, det, sampling_rate=0.8 * units.GHz)
+        # resampler.end()
 
         clean_trace_dict = {}
         for station_id in evt.get_station_ids():
@@ -375,7 +376,7 @@ def lofar_data_processing(
                 use_MC_geometry=False,
                 use_MC_pulses=False,
                 use_voltage_traces=True,
-                n_samples=2048,
+                n_samples=pipeline.AXIS_N_SAMPLES,
                 cross_section_size=200,
                 cross_section_spacing=[10, 10, 10, 10, 10, 10],
                 depths=[400, 500, 600, 700, 800, 900],
@@ -383,6 +384,7 @@ def lofar_data_processing(
                 single_polarization=True,
                 hist_reject=True,
                 all_traces=False,
+                window_mode=pipeline.RIT_WINDOW_MODE,
             )
 
             logger.info("Running depth interferometry...")
@@ -392,11 +394,12 @@ def lofar_data_processing(
                 use_MC_geometry=False,
                 use_MC_pulses=False,
                 use_voltage_traces=True,
-                n_samples=1024,
+                n_samples=pipeline.DEPTH_N_SAMPLES,
                 use_interferometric_axis=True,
                 single_polarization=True,
                 hist_reject=True,
                 all_traces=False,
+                window_mode=pipeline.RIT_WINDOW_MODE,
             )
         except Exception as err:
             logger.exception(f"Failed interferometry for {event_id}, traceback: {err}")
